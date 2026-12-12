@@ -115,7 +115,7 @@ before each request; the handle refuses the aggregate Metal-buffer request
 before exceeding its configured working-set budget and reports the required
 bytes, budget, and an approximate maximum N. The default budget is 45 percent
 of `recommendedMaxWorkingSetSize` and can be overridden with
-`BLAZE_METAL_MEMORY_LIMIT_MB`. Host snapshot archives (at most 128) and
+`BLAZE_METAL_MEMORY_LIMIT_MB`. Host snapshot archives (at most 256) and
 PyTorch-owned MPS tensors are outside that guard; backend info reports snapshot
 bytes separately and benchmarks report peak RSS.
 
@@ -151,6 +151,12 @@ Across 53.7 million edge-mask samples, three pixels on three frames landed on
 opposite sides of the 0.05 float32 border threshold; the long-run gate permits
 at most 32 total and two per frame, while the representative mc-sim camera
 matrix remains byte-exact.
+
+The learned diamond curriculum uses 17 frontier stages over 11 training
+seeds. Snapshot capacity is therefore 256 in the CPU, Metal, and CUDA drivers
+(11 t0 slots plus 11x16 policy-frontier slots = 187). The public
+`blaze_snapshot_capacity()` ABI and backend parity gates assert this value so
+the three implementations cannot silently drift.
 
 ## Part 3 — Fidelity contract
 

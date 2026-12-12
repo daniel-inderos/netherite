@@ -47,8 +47,9 @@
 
 #include "blaze_core.h"
 
-#define BLAZE_MAX_SNAPS 128
 #define BLAZE_ACT_HEADS 13
+
+int blaze_snapshot_capacity(void) { return BLAZE_MAX_SNAPS; }
 
 void blaze_destroy(void *vh);
 

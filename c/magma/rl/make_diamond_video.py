@@ -89,6 +89,40 @@ def stage_at(meta, tick):
     return len(meta["stages"]), "diamond_tools"
 
 
+def learned_stage(obs):
+    """Human-readable progress derived only from the public JSON status."""
+    base, iron, diamond = (obs["inv_counts"], obs["inv_iron"],
+                           obs["inv_diamond"])
+    tools = sum(count > 0 for count in diamond[1:])
+    if tools == 5:
+        return 17, "Complete diamond tool set"
+    if tools:
+        return 13 + min(tools, 4), f"Craft diamond tools ({tools}/5)"
+    if diamond[1] > 0:
+        return 12, "Mine eight remaining natural diamonds"
+    if diamond[0] >= 3:
+        return 11, "Craft the diamond pickaxe"
+    if iron[3] > 0:
+        return 10, "Descend and search for natural diamonds"
+    if iron[2] >= 6:
+        return 9, "Craft an iron pickaxe"
+    if iron[0] > 0:
+        return 8, "Smelt six iron ingots legally"
+    if iron[1] >= 6:
+        return 7, "Craft and place a furnace"
+    if base[6] > 0:
+        return 6, "Mine six natural iron ore"
+    if base[8] > 0:
+        return 5, "Craft stone tools and prepare iron mining"
+    if base[7] >= 2:
+        return 4, "Craft torches"
+    if base[5] > 0 and base[3] >= 3:
+        return 3, "Locate and mine natural coal"
+    if base[5] > 0:
+        return 2, "Dig down and collect cobblestone"
+    return 1, "Gather wood and craft a wooden pickaxe"
+
+
 def inventory_lines(obs):
     base = obs["inv_counts"]
     iron = obs["inv_iron"]
@@ -104,11 +138,13 @@ def inventory_lines(obs):
 
 
 def main():
-    stem = os.path.join(OUT, f"diamond_actions_s{SEED}")
-    with open(stem + ".json") as f:
+    action_path = os.environ.get(
+        "DIAMOND_ACTIONS",
+        os.path.join(OUT, f"diamond_actions_s{SEED}.json"))
+    with open(action_path) as f:
         actions = json.load(f)
-    with open(stem + ".meta.json") as f:
-        meta = json.load(f)
+    meta_path = os.path.splitext(action_path)[0] + ".meta.json"
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else None
     final_capture = ((len(actions) + FRAME_EVERY - 1) // FRAME_EVERY) \
         * FRAME_EVERY
     replay_actions = actions + [{} for _ in
@@ -169,8 +205,12 @@ def main():
         canvas.paste(Image.fromarray(panel_img(obs)),
                      (GAME_W + gap, height - panel_h))
         draw = ImageDraw.Draw(canvas)
-        index, name = stage_at(meta, tick + 1)
-        title = f"{index}/{len(meta['stages'])}  {STAGE_LABELS[name]}"
+        if meta is not None:
+            index, name = stage_at(meta, tick + 1)
+            title = f"{index}/{len(meta['stages'])}  {STAGE_LABELS[name]}"
+        else:
+            index, label = learned_stage(obs)
+            title = f"learned policy  {index}/17  {label}"
         draw.text((12, 8), title, fill=(255, 232, 132), font=bold)
         line1, line2 = inventory_lines(obs)
         draw.text((12, 36), line1, fill=(215, 215, 215), font=small)
@@ -188,7 +228,9 @@ def main():
     src = os.path.join(cdir, f"c_{last:06d}.png")
     for offset in range(1, 3 * FPS + 1):
         shutil.copyfile(src, os.path.join(cdir, f"c_{last + offset:06d}.png"))
-    mp4 = os.path.join(OUT, f"diamond_tools_s{SEED}.mp4")
+    mp4 = os.environ.get(
+        "DIAMOND_VIDEO_OUT",
+        os.path.join(OUT, f"diamond_tools_s{SEED}.mp4"))
     encode(cdir, mp4, fps=FPS)
     print(f"wrote {mp4}", flush=True)
 

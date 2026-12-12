@@ -161,6 +161,7 @@ class VecBlaze:
         self.lib.blaze_capture.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                            ctypes.c_int]
         self.lib.blaze_op_count.restype = ctypes.c_int
+        self.lib.blaze_snapshot_capacity.restype = ctypes.c_int
         self.lib.blaze_op_trace.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         if hasattr(self.lib, "blaze_last_create_error"):
             self.lib.blaze_last_create_error.restype = ctypes.c_char_p
@@ -339,6 +340,9 @@ class VecBlaze:
 
     def snapshot_has_liquid(self, i):
         return self.lib.blaze_snapshot_has_liquid(self.h, i)
+
+    def snapshot_capacity(self):
+        return int(self.lib.blaze_snapshot_capacity())
 
     def set_success_item(self, item):
         """Which item count increase fires the in-kernel +10/done=1: 263

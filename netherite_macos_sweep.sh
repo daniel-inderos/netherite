@@ -237,6 +237,9 @@ fi
 # onto CPU tensors so the MPS smoke above does not conceal a host dependency.
 run_step blaze-reward-parity 600 "$MAGMA" env CUDA_VISIBLE_DEVICES="" \
   uv run --no-project --with numpy,torch python rl/blaze/test_reward_chain.py
+run_step blaze-diamond-contract 600 "$MAGMA" env CUDA_VISIBLE_DEVICES="" \
+  CHAIN_MODE=diamond BLAZE_BACKEND=cpu BLAZE_TORCH_DEVICE=cpu \
+  uv run --no-project --with numpy,torch python rl/blaze/test_diamond_chain.py
 
 if [ "$MODE" = full ]; then
   run_step mcsim-cpu-physics 1200 "$MCSIM" "${JAVA_GOLDEN_ENV[@]}" \

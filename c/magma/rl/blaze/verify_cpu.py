@@ -114,6 +114,8 @@ class Blaze1:
         self.lib.blaze_create.restype = ctypes.c_void_p
         self.lib.blaze_create.argtypes = [ctypes.c_int, ctypes.c_int]
         self.lib.blaze_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.blaze_snapshot_capacity.restype = ctypes.c_int
+        assert self.lib.blaze_snapshot_capacity() == 256
         self.h = self.lib.blaze_create(0, 1)
         assert self.h
         err = ctypes.create_string_buffer(256)
@@ -251,6 +253,8 @@ def main():
                          "INCLUDED) from the fresh-spawn tick-0 snapshot "
                          "rl/out/snaps/s10_t0.bsnp")
     ap.add_argument("--chain-seed", type=int, default=10)
+    ap.add_argument("--chain-snapshot", default=None)
+    ap.add_argument("--chain-actions", default=None)
     ap.add_argument("--iron", action="store_true",
                     help="iron-stage gate: replay "
                          "rl/out/iron_actions_s10.json (craft:6/7 + smelt:1 "
@@ -280,8 +284,10 @@ def main():
         sys.exit(0 if npass == total else 1)
     if args.chain:
         seed = args.chain_seed
-        snap = os.path.join(SNAPS, f"s{seed}_t0.bsnp")
-        acts_path = os.path.join(RL, "out", f"chain_actions_s{seed}.json")
+        snap = args.chain_snapshot or os.path.join(
+            SNAPS, f"s{seed}_t0.bsnp")
+        acts_path = args.chain_actions or os.path.join(
+            RL, "out", f"chain_actions_s{seed}.json")
         if not os.path.exists(snap) or not os.path.exists(acts_path):
             print(f"chain gate: missing {snap} or {acts_path}")
             sys.exit(1)

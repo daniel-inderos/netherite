@@ -248,8 +248,9 @@ def main():
     for k in ("COAL_CHEW", "REWARD_JSON"):
         os.environ.pop(k, None)
     test_iron_milestones()
+    test_diamond_milestones_without_oracle()
     print("test_reward_chain: bitwise parity OK (v1 + v2 param grid, "
-          "spec resolve OK, iron milestones OK)")
+          "spec resolve OK, iron/diamond milestones OK)")
 
 
 def test_iron_milestones():
@@ -290,6 +291,39 @@ def test_iron_milestones():
     assert step(furn=1, ore=6, ingot=2, ipick=1) == 1.0  # +1 ore over best
     mod.reset(torch.tensor([0]))
     assert step(furn=1) == 5.0                     # reset re-arms one-shots
+
+
+def test_diamond_milestones_without_oracle():
+    """23-column diamond terms work with log_t=None (no hidden oracle)."""
+    dev = torch.device("cpu")
+    spec = ChainRewardSpec()
+    spec.time_cost = 0.0
+    spec.chop_dist_coef = 0.0
+    spec.w_diamond_per = 2.0
+    spec.diamond_clamp = 11.0
+    spec.w_dpick_first = 3.0
+    spec.w_dshovel_first = 4.0
+    spec.w_daxe_first = 5.0
+    spec.w_dhoe_first = 6.0
+    spec.w_dsword_first = 7.0
+    mod = ChainReward(1, dev, spec)
+    cam = torch.zeros((1, 36, 64), dtype=torch.int16)
+    acts = torch.zeros((1, 10), dtype=torch.int64)
+    pose = torch.zeros((1, 5))
+    scal = torch.zeros((1, 6))
+    done = torch.zeros(1, dtype=torch.uint8)
+    seed = torch.zeros(1, dtype=torch.int64)
+
+    def step(values):
+        st = torch.zeros((1, 23), dtype=torch.int32)
+        st[0, 17:23] = torch.tensor(values, dtype=torch.int32)
+        return mod.step(st, cam, acts, pose, scal, done, seed, None).item()
+
+    assert step((0, 0, 0, 0, 0, 0)) == 0.0
+    assert step((3, 0, 0, 0, 0, 0)) == 6.0
+    assert step((0, 1, 0, 0, 0, 0)) == 3.0
+    assert step((8, 1, 1, 1, 1, 1)) == 32.0  # +5 diamonds + 4 tools
+    assert step((8, 1, 1, 1, 1, 1)) == 0.0
 
 
 if __name__ == "__main__":

@@ -23,8 +23,9 @@
 #include "blaze_metal.h"
 #include "blaze_metal_shared.h"
 
-#define BLAZE_MAX_SNAPS 128
 #define BLAZE_ACT_HEADS 13
+
+extern "C" int blaze_snapshot_capacity(void) { return BLAZE_MAX_SNAPS; }
 
 using BmClock = std::chrono::steady_clock;
 

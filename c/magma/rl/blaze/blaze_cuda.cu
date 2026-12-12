@@ -50,8 +50,9 @@
 
 #include "blaze_core.h"
 
-#define BLAZE_MAX_SNAPS 128
 #define BLAZE_ACT_HEADS 13
+
+extern "C" int blaze_snapshot_capacity(void) { return BLAZE_MAX_SNAPS; }
 #define CU_TPB 128
 /* k_tick is latency-bound (1 env/thread, big serial per-thread chains) and
  * small-grid: at N=4096 TPB=128 makes only 32 blocks, parking everything on

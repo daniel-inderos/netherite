@@ -178,6 +178,10 @@ fi
 run_step rl-reward-parity 300 "$MAGMA" \
 	env CUDA_VISIBLE_DEVICES="" \
 	uv run --no-project --with numpy,torch python rl/blaze/test_reward_chain.py
+run_step rl-diamond-contract 300 "$MAGMA" \
+	env CUDA_VISIBLE_DEVICES="" CHAIN_MODE=diamond BLAZE_BACKEND=cpu \
+	BLAZE_TORCH_DEVICE=cpu uv run --no-project --with numpy,torch \
+	python rl/blaze/test_diamond_chain.py
 
 # focused scenario + tape unit gates (no Java/GPU): pixel mild-shift, state
 # assertions, scenario materialize/archive, missing-model completeness

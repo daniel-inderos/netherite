@@ -86,6 +86,7 @@ extern "C" {
  * INVARIANT: rny <= 128 (cu_recenter_fill relies on the y>=128
  * half of every window chunk staying air forever) - the loader enforces it. */
 #define CU_RNY_MAX 128
+#define BLAZE_MAX_SNAPS 256
 
 /* inv_counts item ids (rl_mode.c rl_inv_ids) */
 #define CU_INV_IDS {17, 5, 280, 4, 58, 270, 274, 263, 50}

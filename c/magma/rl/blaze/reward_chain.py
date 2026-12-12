@@ -51,6 +51,7 @@ IX_LOG, IX_PLANK, IX_STICK, IX_COBBLE, IX_TABLE, IX_WPICK, IX_SPICK, \
 # progression columns (CU_STATUS_K 23): furnace=61 ironore=15 ingot=265
 # ipick=257, then diamond=264 and diamond pick/shovel/axe/hoe/sword
 IX_FURN, IX_IRONORE, IX_INGOT, IX_IPICK = 13, 14, 15, 16
+IX_DIAMOND, IX_DPICK, IX_DSHOVEL, IX_DAXE, IX_DHOE, IX_DSWORD = range(17, 23)
 
 
 @dataclass
@@ -98,7 +99,25 @@ class ChainRewardSpec:
     w_ironore_per: float = 0.0
     ironore_clamp: float = 3.0
     w_ingot_first: float = 0.0
+    w_ingot_per: float = 0.0
+    ingot_clamp: float = 6.0
     w_ipick_first: float = 0.0
+    # diamond-chain milestones and observation-only shaping. These remain
+    # zero in the legacy torch recipe. The diamond recipe enables them from
+    # a sidecar; all inputs are in the 23-column status ABI or semantic
+    # camera. No world/inventory mutation or hidden ore-position oracle is
+    # consulted at reward time.
+    w_diamond_per: float = 0.0
+    diamond_clamp: float = 11.0
+    w_dpick_first: float = 0.0
+    w_dshovel_first: float = 0.0
+    w_daxe_first: float = 0.0
+    w_dhoe_first: float = 0.0
+    w_dsword_first: float = 0.0
+    ore_crosshair: float = 0.0
+    ore_digprog_coef: float = 0.0
+    deep_descend: float = 0.0
+    diamond_y_target: float = 16.0
 
     @staticmethod
     def resolve():
@@ -146,10 +165,17 @@ class ChainReward:
         # iron chain (only consulted when an iron weight is nonzero)
         self.best_iron = torch.zeros((n_envs, 4), dtype=torch.int32,
                                      device=device)
+        self.best_diamond = torch.zeros((n_envs, 6), dtype=torch.int32,
+                                        device=device)
         self.flag_furn = torch.zeros(n_envs, dtype=torch.bool, device=device)
         self._iron_on = any((spec.w_furnace_first, spec.w_furnace_open,
                              spec.w_ironore_per, spec.w_ingot_first,
-                             spec.w_ipick_first))
+                             spec.w_ingot_per, spec.w_ipick_first))
+        self._diamond_on = any((spec.w_diamond_per, spec.w_dpick_first,
+                                spec.w_dshovel_first, spec.w_daxe_first,
+                                spec.w_dhoe_first, spec.w_dsword_first,
+                                spec.ore_crosshair, spec.ore_digprog_coef,
+                                spec.deep_descend))
 
     def reset(self, idx):
         """Episode-end reset for lanes idx (LongTensor on self.dev)."""
@@ -161,6 +187,7 @@ class ChainReward:
         self.prev_digp[idx] = 1e9   # no spurious dig delta across resets
         self.min_y[idx] = 1e9       # depth record restarts clean
         self.best_iron[idx] = 0
+        self.best_diamond[idx] = 0
         self.flag_furn[idx] = False
 
     def step(self, status, cam, acts, pose, scal, done, lane_seed_t, log_t):
@@ -214,9 +241,24 @@ class ChainReward:
             r += di[:, 1].clamp(max=s.ironore_clamp) * s.w_ironore_per
             r += (self.best_iron[:, 2].eq(0) & newi[:, 2].gt(0)).float() \
                 * s.w_ingot_first
+            r += di[:, 2].clamp(max=s.ingot_clamp) * s.w_ingot_per
             r += (self.best_iron[:, 3].eq(0) & newi[:, 3].gt(0)).float() \
                 * s.w_ipick_first
             self.best_iron = newi
+
+        # ---- diamond milestones (default off) ----
+        if self._diamond_on:
+            std = status[:, IX_DIAMOND:IX_DSWORD + 1]
+            newd = torch.maximum(self.best_diamond, std)
+            dd = (newd - self.best_diamond).float()
+            r += dd[:, 0].clamp(max=s.diamond_clamp) * s.w_diamond_per
+            weights = (s.w_dpick_first, s.w_dshovel_first,
+                       s.w_daxe_first, s.w_dhoe_first, s.w_dsword_first)
+            for j, weight in enumerate(weights, start=1):
+                if weight != 0.0:
+                    r += (self.best_diamond[:, j].eq(0) &
+                          newd[:, j].gt(0)).float() * weight
+            self.best_diamond = newd
 
         center = cam[:, CY, CX]
         atk = acts[:, 4] == 1
@@ -226,17 +268,22 @@ class ChainReward:
             & (self.best[:, IX_WPICK] == 0)
         if chopping.any():
             idx = chopping.nonzero(as_tuple=True)[0]
-            p3 = pose[idx, :3].clone()
-            p3[:, 1] += 1.62
-            ld = (log_t[lane_seed_t[idx]] -
-                  p3.unsqueeze(1)).square().sum(-1).min(dim=1) \
-                .values.sqrt()
-            havep = self.prev_logd[idx] >= 0
-            shp = torch.zeros_like(ld)
-            shp[havep] = s.chop_dist_coef * \
-                (self.prev_logd[idx][havep] - ld[havep])
-            r[idx] += shp.clamp(-s.chop_dist_clamp, s.chop_dist_clamp)
-            self.prev_logd[idx] = ld
+            if s.chop_dist_coef != 0.0:
+                if log_t is None:
+                    raise ValueError(
+                        "log_t is required when chop_dist_coef != 0")
+                p3 = pose[idx, :3].clone()
+                p3[:, 1] += 1.62
+                ld = (log_t[lane_seed_t[idx]] -
+                      p3.unsqueeze(1)).square().sum(-1).min(dim=1) \
+                    .values.sqrt()
+                havep = self.prev_logd[idx] >= 0
+                shp = torch.zeros_like(ld)
+                shp[havep] = s.chop_dist_coef * \
+                    (self.prev_logd[idx][havep] - ld[havep])
+                r[idx] += shp.clamp(-s.chop_dist_clamp,
+                                    s.chop_dist_clamp)
+                self.prev_logd[idx] = ld
             r[idx] += (atk[idx] & (center[idx] == 17)).float() \
                 * s.chop_crosshair
         self.prev_logd[~chopping] = -1.0
@@ -298,6 +345,32 @@ class ChainReward:
             rec_gain = torch.where(self.min_y > 1e8,
                                    torch.zeros_like(rec_gain), rec_gain)
             r += (hunting & no_coal_scan).float() * s.hunt_desc * rec_gain
+        # ---- natural iron/diamond mining, using visible semantic pixels ----
+        if self._diamond_on:
+            held = status[:, 10]
+            need_iron = self.best_iron[:, 1] < 6
+            need_diamond = (self.best_diamond[:, 0] < 8) | \
+                (self.best_diamond[:, 1] == 0)
+            iron_px = center == 15
+            diamond_px = center == 56
+            valid_iron_pick = (held == 274) | (held == 257) | (held == 278)
+            valid_diamond_pick = (held == 257) | (held == 278)
+            ore_focus = (need_iron & iron_px & valid_iron_pick) | \
+                (need_diamond & diamond_px & valid_diamond_pick)
+            r += (atk & ore_focus).float() * s.ore_crosshair
+            r += ore_focus.float() * dprog * s.ore_digprog_coef
+
+            # Once an iron pick exists, reward only NEW depth records down to
+            # diamond level. This is derived from public pose/status and does
+            # not reveal a hidden ore location.
+            descending = (self.best_iron[:, 3] > 0) & \
+                (self.best_diamond[:, 0] == 0) & \
+                (pose[:, 1] > s.diamond_y_target)
+            if s.deep_descend != 0.0:
+                rec_gain = (self.min_y - pose[:, 1]).clamp(0.0, 2.0)
+                rec_gain = torch.where(self.min_y > 1e8,
+                                       torch.zeros_like(rec_gain), rec_gain)
+                r += descending.float() * s.deep_descend * rec_gain
         self.min_y = torch.minimum(self.min_y, pose[:, 1])
 
         # ---- terminal ----

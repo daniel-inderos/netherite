@@ -136,7 +136,7 @@ training smoke uses `N=32`. Creation sums the persistent Metal shared-buffer
 pools and refuses to exceed 45 percent of `recommendedMaxWorkingSetSize`, with
 required bytes, budget, and a computed approximate maximum batch size.
 Override only for measured experiments with `BLAZE_METAL_MEMORY_LIMIT_MB`.
-That guard does not include host snapshot archives (capped at 128 snapshots) or
+That guard does not include host snapshot archives (capped at 256 snapshots) or
 PyTorch-owned MPS tensors. `host_snapshot_bytes` reports the former, and the
 benchmark's peak RSS exposes combined process pressure.
 

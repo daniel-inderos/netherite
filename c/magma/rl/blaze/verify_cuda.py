@@ -318,9 +318,10 @@ def _raw_act(act):
 def run_chain(args, iron=False):
     seed = args.chain_seed
     tag = "iron" if iron else "chain"
-    snap = os.path.join(SNAPS, f"s{seed}_t0_iron.bsnp" if iron
-                        else f"s{seed}_t0.bsnp")
-    acts_path = os.path.join(RL, "out", f"{tag}_actions_s{seed}.json")
+    snap = args.chain_snapshot or os.path.join(
+        SNAPS, f"s{seed}_t0_iron.bsnp" if iron else f"s{seed}_t0.bsnp")
+    acts_path = args.chain_actions or os.path.join(
+        RL, "out", f"{tag}_actions_s{seed}.json")
     if not os.path.exists(snap) or not os.path.exists(acts_path):
         print(f"{tag} gate: missing {snap} or {acts_path}")
         return False
@@ -332,6 +333,10 @@ def run_chain(args, iron=False):
           f"{nl} identical lanes vs batch-of-1 CPU, byte-exact every tick")
     cpu = VecBlaze(1, device=0, so_path=CPU_SO)
     cuda = VecBlaze(nl, device=args.device, so_path=CUDA_SO)
+    if cpu.snapshot_capacity() != 256 or cuda.snapshot_capacity() != 256:
+        raise AssertionError(
+            f"snapshot capacity differs: CPU={cpu.snapshot_capacity()} "
+            f"CUDA={cuda.snapshot_capacity()}")
     for e, n in ((cpu, 1), (cuda, nl)):
         _raw_abi(e)
         e.load_snapshots([snap])
@@ -534,6 +539,8 @@ def main():
                     help="full spawn-to-torch chain gate (CUDA lanes vs CPU)")
     ap.add_argument("--chain-seed", type=int, default=10)
     ap.add_argument("--chain-lanes", type=int, default=64)
+    ap.add_argument("--chain-snapshot", default=None)
+    ap.add_argument("--chain-actions", default=None)
     ap.add_argument("--iron", action="store_true",
                     help="iron-stage gate (furnace/smelt/craft:6,7; "
                          "make_iron_actions.py artifacts) - CUDA lanes vs CPU")

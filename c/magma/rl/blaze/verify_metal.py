@@ -155,6 +155,10 @@ def setup_pair(n, snapshot, device=0):
         cpu.close(); metal.close()
         raise AssertionError(
             f"explicit backend selection lost: {cpu.backend}/{metal.backend}")
+    if cpu.snapshot_capacity() != 256 or metal.snapshot_capacity() != 256:
+        raise AssertionError(
+            f"snapshot capacity differs: CPU={cpu.snapshot_capacity()} "
+            f"Metal={metal.snapshot_capacity()}")
     for env in (cpu, metal):
         env.load_snapshots([snapshot])
         env.assign(np.zeros(n, dtype=np.int32))
