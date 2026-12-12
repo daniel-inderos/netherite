@@ -6,6 +6,7 @@
  * File layout (little-endian, packed):
  *   RlSnapHead | n_items x RlSnapItem | rnx*rny*rnz u16 packed (id<<4)|meta
  *   (index (ix*rny+iy)*rnz+iz) | u32 ncoal | ncoal x (i32 wx,wy,wz)
+ *   | v3 RlSnapFurnaceState
  *
  * Player pose/box are WINDOW-LOCAL doubles plus the ox/oz origin: restoring
  * local+origin reproduces the exact double bits (world = local + origin
@@ -26,6 +27,7 @@ extern "C" {
                                    * than this in one region -> ncont = -1 and
                                    * consumers fall back to the full window
                                    * scan (value-identical, just slow) */
+#define BLAZE_SNAP_MAX_FURNACES 16
 
 #pragma pack(push, 1)
 typedef struct {
@@ -65,6 +67,21 @@ typedef struct {
     double x, y, z, mx, my, mz;    /* world coords */
     int item, count, meta, age, pickup_delay, lifespan, on_ground;
 } RlSnapItem;
+typedef struct {
+    int item, count, meta;
+} RlSnapStack;
+typedef struct {
+    int active, wx, wy, wz;
+    RlSnapStack input, fuel, output;
+    int burn_time, current_burn_time, cook_time, total_cook;
+} RlSnapFurnace;
+typedef struct {
+    char magic[4];                 /* "BFST" */
+    unsigned version;              /* 1 */
+    unsigned n_furnaces;           /* BLAZE_SNAP_MAX_FURNACES */
+    int active_furnace;            /* -1 or index into furnaces */
+    RlSnapFurnace furnaces[BLAZE_SNAP_MAX_FURNACES];
+} RlSnapFurnaceState;
 #pragma pack(pop)
 
 /* ---- host-side loader (rl/blaze/blaze_snapshot.c; NOT linked into the
@@ -84,11 +101,40 @@ typedef struct {
                                     * ncont; ids 58/61/62), derived from the
                                     * region at load - NOT part of .bsnp */
     int            ncont;          /* -1 = > BLAZE_SNAP_MAX_CONT (fallback) */
+    RlSnapFurnaceState furnace;     /* v3 exact live furnace/container state */
+    int            has_furnace_state; /* old snapshots never fabricate it */
 } CuSnapshot;
+
+/* v2 keeps the packed header size while preserving the active/overflow split.
+ * v3 retains that packed n_items field and appends mandatory exact furnace
+ * state. v1 remains byte-for-byte compatible and implicitly has
+ * active == total <= 48. */
+#define BLAZE_SNAPSHOT_VERSION_V1 1u
+#define BLAZE_SNAPSHOT_VERSION_V2 2u
+#define BLAZE_SNAPSHOT_VERSION_V3 3u
+#define BLAZE_FURNACE_STATE_VERSION 1u
+#define BLAZE_SNAPSHOT_ITEM_MASK  0xffffu
+static inline unsigned blaze_snapshot_file_total(const RlSnapHead *h) {
+    return h->version >= BLAZE_SNAPSHOT_VERSION_V2
+        ? h->n_items & BLAZE_SNAPSHOT_ITEM_MASK : h->n_items;
+}
+static inline unsigned blaze_snapshot_file_active(const RlSnapHead *h) {
+    return h->version >= BLAZE_SNAPSHOT_VERSION_V2
+        ? h->n_items >> 16 : h->n_items;
+}
+static inline unsigned blaze_snapshot_pack_items(unsigned active,
+                                                 unsigned total) {
+    return (active << 16) | total;
+}
 
 /* Load a .bsnp into *out (mallocs cells/coal; blaze_snapshot_free releases).
  * Returns 1 on success, else 0 with a message in err. */
 int  blaze_snapshot_load(const char *path, CuSnapshot *out,
+                         char *err, int err_cap);
+/* Persist an already-captured host snapshot in the canonical fail-closed v3
+ * layout. Returns 1 on success. A loaded v1/v2 snapshot cannot be re-saved
+ * until a live capture supplies exact furnace state. */
+int  blaze_snapshot_save(const char *path, const CuSnapshot *snap,
                          char *err, int err_cap);
 void blaze_snapshot_free(CuSnapshot *s);
 

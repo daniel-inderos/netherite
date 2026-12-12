@@ -327,9 +327,50 @@ typedef struct {
  * restore: --snapshot-in). RlSnapHead/RlSnapItem + the file layout live in
  * rl/blaze/blaze_snapshot.h, SHARED with the batched-env reader - this file
  * remains the canonical writer. NOT captured (see gm_player_ctl_dig_export
- * note + report): furnace states, craft grid, cursor stack, world clock,
+ * note + report): craft grid, cursor stack, world clock,
  * eat/bow/fov statics, break/place/swing counters, projectiles, mobs. */
 #include "rl/blaze/blaze_snapshot.h"
+
+_Static_assert(GM_RUNTIME_FURNACES == BLAZE_SNAP_MAX_FURNACES,
+               "runtime and .bsnp furnace capacities must match");
+
+static int rl_snapshot_stack_valid(const RlSnapStack *s) {
+    if (s->count < 0 || s->count > 64 || s->item < 0 || s->meta < 0)
+        return 0;
+    return s->count != 0 || (s->item == 0 && s->meta == 0);
+}
+
+static int rl_snapshot_furnace_valid(const RlSnapHead *h,
+                                     const RlSnapFurnaceState *s) {
+    unsigned i;
+    if (memcmp(s->magic, "BFST", 4) != 0 ||
+        s->version != BLAZE_FURNACE_STATE_VERSION ||
+        s->n_furnaces != BLAZE_SNAP_MAX_FURNACES ||
+        s->active_furnace < -1 ||
+        s->active_furnace >= BLAZE_SNAP_MAX_FURNACES ||
+        ((h->container == 2) != (s->active_furnace >= 0)))
+        return 0;
+    for (i = 0; i < s->n_furnaces; ++i) {
+        const RlSnapFurnace *f = &s->furnaces[i];
+        if ((f->active != 0 && f->active != 1) ||
+            !rl_snapshot_stack_valid(&f->input) ||
+            !rl_snapshot_stack_valid(&f->fuel) ||
+            !rl_snapshot_stack_valid(&f->output) ||
+            f->burn_time < 0 || f->current_burn_time < 0 ||
+            f->cook_time < 0 || f->total_cook < 0 ||
+            f->burn_time > (1 << 24) ||
+            f->current_burn_time > (1 << 24) ||
+            f->cook_time > (1 << 24) || f->total_cook > (1 << 24))
+            return 0;
+    }
+    if (s->active_furnace >= 0) {
+        const RlSnapFurnace *f = &s->furnaces[s->active_furnace];
+        if (!f->active || f->wx != h->container_wx ||
+            f->wy != h->container_wy || f->wz != h->container_wz)
+            return 0;
+    }
+    return 1;
+}
 
 /* radius = horizontal half-extent of the region in blocks ("snapshot_r"
  * action key, default 32 = the original 64x128x64 region). Everything the
@@ -337,16 +378,17 @@ typedef struct {
  * reach 49 blocks), so full-chain snapshots use a larger radius. */
 static int rl_snapshot_write(GmRuntime *r, const char *path, int radius) {
     RlSnapHead h;
+    RlSnapFurnaceState furnace;
     GmPlayerCtlSnap d;
-    RlSnapItem items[GM_LIVE_MAX];
+    RlSnapItem items[BLAZE_SNAP_MAX_ITEMS];
     u16 *cells;
     FILE *f;
-    unsigned ncoal = 0;
+    unsigned ncoal = 0, active_items, total_items;
     int i, x, y, z, ok = 1;
 
     memset(&h, 0, sizeof h);
     memcpy(h.magic, "BSNP", 4);
-    h.version = 1;
+    h.version = BLAZE_SNAPSHOT_VERSION_V3;
     h.seed = r->seed; h.tick = r->tick;
     h.ox = r->ox; h.oz = r->oz;
     h.px = r->player.ent.posX; h.py = r->player.ent.posY;
@@ -401,6 +443,45 @@ static int rl_snapshot_write(GmRuntime *r, const char *path, int radius) {
         it->lifespan = e->lifespan; it->on_ground = e->on_ground;
         ++h.n_items;
     }
+    active_items = h.n_items;
+    for (i = 0; i < r->entities.n_overflow &&
+                h.n_items < BLAZE_SNAP_MAX_ITEMS; ++i) {
+        RlSnapItem *it = &items[h.n_items++];
+        ICStack s = r->entities.overflow[i];
+        memset(it, 0, sizeof *it);
+        it->x = r->entities.overflow_x[i];
+        it->y = r->entities.overflow_y[i];
+        it->z = r->entities.overflow_z[i];
+        it->item = s.item; it->count = s.count; it->meta = s.meta;
+        it->pickup_delay = r->entities.overflow_delay[i];
+        it->lifespan = 6000;
+    }
+    total_items = h.n_items;
+    h.n_items = blaze_snapshot_pack_items(active_items, total_items);
+    memset(&furnace, 0, sizeof furnace);
+    memcpy(furnace.magic, "BFST", 4);
+    furnace.version = BLAZE_FURNACE_STATE_VERSION;
+    furnace.n_furnaces = BLAZE_SNAP_MAX_FURNACES;
+    furnace.active_furnace = r->active_furnace;
+    for (i = 0; i < GM_RUNTIME_FURNACES; ++i) {
+        const GmRuntimeFurnace *src = &r->furnaces[i];
+        RlSnapFurnace *dst = &furnace.furnaces[i];
+        dst->active = src->active;
+        dst->wx = src->wx; dst->wy = src->wy; dst->wz = src->wz;
+        dst->input.item = src->state.input.item;
+        dst->input.count = src->state.input.count;
+        dst->input.meta = src->state.input.meta;
+        dst->fuel.item = src->state.fuel.item;
+        dst->fuel.count = src->state.fuel.count;
+        dst->fuel.meta = src->state.fuel.meta;
+        dst->output.item = src->state.output.item;
+        dst->output.count = src->state.output.count;
+        dst->output.meta = src->state.output.meta;
+        dst->burn_time = src->state.burn_time;
+        dst->current_burn_time = src->state.current_burn_time;
+        dst->cook_time = src->state.cook_time;
+        dst->total_cook = src->state.total_cook;
+    }
     if (radius < 8) radius = 8;
     if (radius > 128) radius = 128;
     h.rx0 = (int)floor(h.px + (double)h.ox) - radius;
@@ -425,8 +506,8 @@ static int rl_snapshot_write(GmRuntime *r, const char *path, int radius) {
     f = fopen(path, "wb");
     if (!f) { free(cells); return 0; }
     ok = ok && fwrite(&h, sizeof h, 1, f) == 1;
-    ok = ok && (h.n_items == 0 ||
-                fwrite(items, sizeof items[0], h.n_items, f) == h.n_items);
+    ok = ok && (total_items == 0 ||
+                fwrite(items, sizeof items[0], total_items, f) == total_items);
     ok = ok && fwrite(cells, sizeof *cells,
                       (size_t)h.rnx * h.rny * h.rnz, f) ==
                    (size_t)h.rnx * h.rny * h.rnz;
@@ -442,24 +523,29 @@ static int rl_snapshot_write(GmRuntime *r, const char *path, int radius) {
                     c[0] = h.rx0 + x; c[1] = h.ry0 + y; c[2] = h.rz0 + z;
                     ok = fwrite(c, sizeof c, 1, f) == 1;
                 }
+    ok = ok && fwrite(&furnace, sizeof furnace, 1, f) == 1;
     free(cells);
     if (fclose(f) != 0) ok = 0;
     fprintf(stderr, "[rl] snapshot %s: %s (tick %lld, %u items, %u coal)\n",
-            ok ? "written" : "WRITE FAILED", path, h.tick, h.n_items, ncoal);
+            ok ? "written" : "WRITE FAILED", path, h.tick, total_items, ncoal);
     return ok;
 }
 
 static int rl_snapshot_load(GmRuntime *r, const char *path,
                             char *err, int err_cap) {
     RlSnapHead h;
+    RlSnapFurnaceState furnace;
     GmPlayerCtlSnap d;
     u16 *cells = NULL;
     FILE *f = fopen(path, "rb");
-    int i, x, y, z;
+    unsigned total_items, active_items, ncoal, file_version;
+    int i, x, y, z, has_furnace_block = 0, has_furnace_state = 0;
 
     if (!f) { snprintf(err, (size_t)err_cap, "cannot open %s", path); return 0; }
     if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, "BSNP", 4) != 0 ||
-        h.version != 1) {
+        (h.version != BLAZE_SNAPSHOT_VERSION_V1 &&
+         h.version != BLAZE_SNAPSHOT_VERSION_V2 &&
+         h.version != BLAZE_SNAPSHOT_VERSION_V3)) {
         snprintf(err, (size_t)err_cap, "bad .bsnp header: %s", path);
         fclose(f); return 0;
     }
@@ -468,27 +554,43 @@ static int rl_snapshot_load(GmRuntime *r, const char *path,
                  "snapshot seed %lld != --seed %lld", h.seed, r->seed);
         fclose(f); return 0;
     }
-    if (h.n_items > GM_LIVE_MAX || h.rnx <= 0 || h.rny <= 0 || h.rnz <= 0 ||
+    file_version = h.version;
+    total_items = blaze_snapshot_file_total(&h);
+    active_items = blaze_snapshot_file_active(&h);
+    if (total_items > GM_LIVE_MAX + GM_LIVE_OVERFLOW_MAX ||
+        active_items > GM_LIVE_MAX || active_items > total_items ||
+        total_items - active_items > GM_LIVE_OVERFLOW_MAX ||
+        h.rnx <= 0 || h.rny <= 0 || h.rnz <= 0 ||
         (long)h.rnx * h.rny * h.rnz > (long)1 << 24) {
         snprintf(err, (size_t)err_cap, "implausible .bsnp counts: %s", path);
         fclose(f); return 0;
     }
     memset(&r->entities, 0, sizeof r->entities);
-    for (i = 0; i < (int)h.n_items; ++i) {
+    for (i = 0; i < (int)total_items; ++i) {
         RlSnapItem it;
-        GmLiveEnt *e = &r->entities.ents[i];
         if (fread(&it, sizeof it, 1, f) != 1) {
             snprintf(err, (size_t)err_cap, "truncated .bsnp items: %s", path);
             fclose(f); return 0;
         }
-        e->active = 1; e->type = 0;
-        e->x = it.x; e->y = it.y; e->z = it.z;
-        e->mx = it.mx; e->my = it.my; e->mz = it.mz;
-        e->item = it.item; e->count = it.count; e->meta = it.meta;
-        e->age = it.age; e->pickup_delay = it.pickup_delay;
-        e->lifespan = it.lifespan; e->on_ground = it.on_ground;
-        r->entities.n_active++;
+        if ((unsigned)i < active_items) {
+            GmLiveEnt *e = &r->entities.ents[i];
+            e->active = 1; e->type = 0;
+            e->x = it.x; e->y = it.y; e->z = it.z;
+            e->mx = it.mx; e->my = it.my; e->mz = it.mz;
+            e->item = it.item; e->count = it.count; e->meta = it.meta;
+            e->age = it.age; e->pickup_delay = it.pickup_delay;
+            e->lifespan = it.lifespan; e->on_ground = it.on_ground;
+            r->entities.n_active++;
+        } else {
+            int k = r->entities.n_overflow++;
+            r->entities.overflow[k] = ic_mk(it.item, it.count, it.meta);
+            r->entities.overflow_x[k] = it.x;
+            r->entities.overflow_y[k] = it.y;
+            r->entities.overflow_z[k] = it.z;
+            r->entities.overflow_delay[k] = it.pickup_delay;
+        }
     }
+    h.n_items = total_items;
     cells = (u16 *)malloc((size_t)h.rnx * h.rny * h.rnz * sizeof *cells);
     if (!cells || fread(cells, sizeof *cells,
                         (size_t)h.rnx * h.rny * h.rnz, f) !=
@@ -496,7 +598,38 @@ static int rl_snapshot_load(GmRuntime *r, const char *path,
         snprintf(err, (size_t)err_cap, "truncated .bsnp region: %s", path);
         free(cells); fclose(f); return 0;
     }
-    fclose(f);  /* trailing coal list is a derivable mirror; not needed */
+    for (i = 0; i < h.rnx * h.rny * h.rnz; ++i) {
+        int id = mc_state_id(cells[i]);
+        if (id == 61 || id == 62) has_furnace_block = 1;
+    }
+    if (fread(&ncoal, sizeof ncoal, 1, f) != 1 ||
+        (size_t)ncoal > (size_t)h.rnx * h.rny * h.rnz) {
+        snprintf(err, (size_t)err_cap, "truncated .bsnp coal count: %s", path);
+        free(cells); fclose(f); return 0;
+    }
+    for (i = 0; i < (int)ncoal; ++i) {
+        int xyz[3];
+        if (fread(xyz, sizeof xyz, 1, f) != 1) {
+            snprintf(err, (size_t)err_cap,
+                     "truncated .bsnp coal list: %s", path);
+            free(cells); fclose(f); return 0;
+        }
+    }
+    memset(&furnace, 0, sizeof furnace);
+    if (file_version == BLAZE_SNAPSHOT_VERSION_V3) {
+        if (fread(&furnace, sizeof furnace, 1, f) != 1 ||
+            !rl_snapshot_furnace_valid(&h, &furnace)) {
+            snprintf(err, (size_t)err_cap,
+                     "missing/invalid v3 furnace state: %s", path);
+            free(cells); fclose(f); return 0;
+        }
+        has_furnace_state = 1;
+    } else if (has_furnace_block || h.container == 2) {
+        snprintf(err, (size_t)err_cap,
+                 "legacy snapshot has furnace without v3 state: %s", path);
+        free(cells); fclose(f); return 0;
+    }
+    fclose(f);
 
     gm_world_ensure(r->world, psv_floordiv16(h.rx0 + h.rnx / 2),
                     psv_floordiv16(h.rz0 + h.rnz / 2), (h.rnx / 2 + 15) / 16 + 1);
@@ -545,6 +678,27 @@ static int rl_snapshot_load(GmRuntime *r, const char *path,
     r->container = h.container;
     r->container_wx = h.container_wx; r->container_wy = h.container_wy;
     r->container_wz = h.container_wz;
+    memset(r->furnaces, 0, sizeof r->furnaces);
+    r->active_furnace = -1;
+    if (has_furnace_state) {
+        for (i = 0; i < GM_RUNTIME_FURNACES; ++i) {
+            const RlSnapFurnace *src = &furnace.furnaces[i];
+            GmRuntimeFurnace *dst = &r->furnaces[i];
+            dst->active = src->active;
+            dst->wx = src->wx; dst->wy = src->wy; dst->wz = src->wz;
+            dst->state.input = sr_mk(src->input.item, src->input.count,
+                                     src->input.meta);
+            dst->state.fuel = sr_mk(src->fuel.item, src->fuel.count,
+                                    src->fuel.meta);
+            dst->state.output = sr_mk(src->output.item, src->output.count,
+                                      src->output.meta);
+            dst->state.burn_time = src->burn_time;
+            dst->state.current_burn_time = src->current_burn_time;
+            dst->state.cook_time = src->cook_time;
+            dst->state.total_cook = src->total_cook;
+        }
+        r->active_furnace = furnace.active_furnace;
+    }
     rl_world_dirty = h.world_dirty;
     r->player.inv.current_item = h.hotbar_sel;
     for (i = 0; i < 37; ++i)
@@ -748,6 +902,28 @@ static void rl_emit_obs(GmRuntime *r, int bin, int want_cam) {
                rl_inv_count(r, 264), rl_inv_count(r, 278),
                rl_inv_count(r, 277), rl_inv_count(r, 279),
                rl_inv_count(r, 293), rl_inv_count(r, 276));
+        /* Public survival-inventory layout for learned slot management.
+         * Progression consumers keep using the stable aggregate status ABI;
+         * these arrays expose no hidden state, only the same 36 slots a
+         * player sees in the inventory screen. */
+        printf("],\"inventory_ids\":[");
+        for (i = 0; i < ISR_MAIN_SLOTS; ++i) {
+            ICStack stack = isr_get_stack(&r->player.inv, i);
+            printf("%s%d", i ? "," : "",
+                   isr_is_empty(&stack) ? 0 : stack.item);
+        }
+        printf("],\"inventory_counts\":[");
+        for (i = 0; i < ISR_MAIN_SLOTS; ++i) {
+            ICStack stack = isr_get_stack(&r->player.inv, i);
+            printf("%s%d", i ? "," : "",
+                   isr_is_empty(&stack) ? 0 : stack.count);
+        }
+        printf("],\"inventory_meta\":[");
+        for (i = 0; i < ISR_MAIN_SLOTS; ++i) {
+            ICStack stack = isr_get_stack(&r->player.inv, i);
+            printf("%s%d", i ? "," : "",
+                   isr_is_empty(&stack) ? 0 : stack.meta);
+        }
         printf("],\"blocks\":[");
         for (i = 0; i < RL_NBLOCKS; ++i) {
             if (i < nblk)
@@ -859,7 +1035,22 @@ int gm_rl_run(const GmConfig *cfg) {
                                         (int)rl_num(line, "snapshot_r", 32));
         }
         {
+            int source = (int)rl_num(line, "inventory_source", -1);
+            int destination = (int)rl_num(line, "inventory_hotbar", -1);
             int craft = (int)rl_num(line, "craft", -1);
+            if (!((source == -1 && destination == -1) ||
+                  (source >= 9 && source < ISR_MAIN_SLOTS &&
+                   destination >= 0 && destination < 9))) {
+                fprintf(stderr,
+                        "rl: inventory swap must be (-1,-1) or source 9..35 and destination 0..8\n");
+                run_failed = 1;
+                break;
+            }
+            if (source >= 0) {
+                ICStack tmp = r.player.inv.main[source];
+                r.player.inv.main[source] = r.player.inv.main[destination];
+                r.player.inv.main[destination] = tmp;
+            }
             if (craft >= 0) (void)rl_do_craft(&r, craft);
             if ((int)rl_num(line, "interact", 0)) (void)rl_do_interact(&r);
             if ((int)rl_num(line, "smelt", 0)) (void)rl_do_smelt(&r);

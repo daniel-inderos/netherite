@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "WARNING: region contains liquid (ids 8-11); "
                         "fluids are not simulated\n");
     assign = (int *)calloc((size_t)n, sizeof *assign);
-    actions = (double *)calloc((size_t)n * 13, sizeof *actions);
+    actions = (double *)calloc((size_t)n * 15, sizeof *actions);
     cam = (unsigned short *)malloc((size_t)n * CU_NPIX * sizeof *cam);
     dep = (unsigned char *)malloc((size_t)n * CU_NPIX);
     edg = (unsigned char *)malloc((size_t)n * CU_NPIX);
@@ -95,9 +95,9 @@ int main(int argc, char **argv) {
     t0 = now_s();
     for (d = 0; d < decisions; ++d) {
         for (i = 0; i < n; ++i) {
-            /* the historical 5-head draws, expanded to the 13-double raw
+            /* the historical 5-head draws, expanded to the 15-double raw
              * action layout exactly like blaze.py's legacy expansion */
-            double *a = &actions[i * 13];
+            double *a = &actions[i * 15];
             static const double yaws[3] = {-15.0, 0.0, 15.0};
             static const double pitches[3] = {-10.0, 0.0, 10.0};
             a[2] = yaws[rng_next() % 3u];                   /* dyaw    */
@@ -108,6 +108,8 @@ int main(int argc, char **argv) {
             a[1] = a[5] = a[6] = a[8] = a[11] = a[12] = 0.0;
             a[9] = -1.0;                                    /* hotbar  */
             a[10] = -1.0;                                   /* craft   */
+            a[13] = -1.0;                                   /* no swap */
+            a[14] = -1.0;
         }
         if (blaze_step(h, actions, repeat, cam, dep, edg, scal, rew, done,
                        pose) != 0) {

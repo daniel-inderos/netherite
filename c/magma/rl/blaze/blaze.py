@@ -10,11 +10,14 @@ Action tensor: EITHER
   - legacy 5-head int [N,5] act_dict indices (dyaw, dpitch, forward, jump,
     attack) - expanded here to the full layout with the exact old numeric
     decode (bit-identical trainer semantics), OR
-  - full float64 [N,13] raw action rows in blaze_tick_raw order:
+  - full float64 [N,15] raw action rows in blaze_tick_raw order:
     {forward, strafe, dyaw(deg), dpitch(deg), jump, sneak, sprint, attack,
      use, hotbar(0..8 or -1), craft(rl_crafts 0..12 or -1), interact(0/1),
-    smelt(0/1)}. dyaw/dpitch apply on sub-tick 0 only; craft/interact/smelt
-    fire once, pre-tick. Legacy [N,12] rows (pre-iron) are zero-padded to 13.
+    smelt(0/1), inventory_source(9..35 or -1),
+    inventory_hotbar(0..8 or -1)}. The inventory pair is either both disabled
+    or both valid and swaps exactly those sampled slots. dyaw/dpitch apply on
+    sub-tick 0 only; swap/craft/interact/smelt fire once, pre-tick. Legacy
+    [N,12] and [N,13] rows are padded with later primitives disabled.
 Buffers:
   cuda backend: torch tensors on cuda:<device>; step() passes .data_ptr()
                 straight into the kernels (zero-copy). actions must be a
@@ -36,11 +39,16 @@ Chain extras (blaze_step_full / capture / success-item, 2026-07-15):
     container, dig permille, furnace, iron ore, iron ingot, iron pick,
     diamond, diamond pick/shovel/axe/hoe/sword},
     refreshed by every step().
+  env.inventory int32 [N,36,3] = public survival slot layout as interleaved
+    (item id, count, meta/damage), hotbar slots 0..8 then backpack slots
+    9..35.
   env.set_success_item(id): which item count increase fires +10/done=1
     (263 default = legacy coal, 50 = torches, 0 = never; applies at reset).
   env.capture(env_idx, slot): snapshot a live env into snapshot slot
     (self-generated start-state curriculum); slot appends at n_snaps or
     overwrites - keep a fixed slot->seed discipline (see blaze_capture).
+  env.save_snapshot(slot, path): atomically persist a captured slot as a
+    canonical .bsnp. No environment or inventory field is synthesized.
 
 Usage:
     env = VecBlaze(1024, device=0)
@@ -61,9 +69,14 @@ METAL_DYLIB = os.path.join(HERE, "blaze_metal.dylib")
 
 CAM_H, CAM_W, NPIX = 36, 64, 36 * 64
 NSCAL, NPOSE, NHEADS = 6, 5, 5   # NHEADS = legacy trainer head count
-NACT = 13                        # full raw action row (blaze_tick_raw order)
+NACT = 15                        # full raw action row (blaze_tick_raw order)
+NACT_PRE_INVENTORY = 13          # previous full ABI, swap fields padded off
 NACT_LEGACY = 12                 # pre-iron rows, zero-padded (smelt=0)
 NSTATUS = 23                     # CU_STATUS_K (blaze_fill_status layout)
+NINVENTORY = 108                 # 36 public (item id,count,meta) triples
+ABI_VERSION = 6
+SNAPSHOT_VERSION = 3
+FURNACE_STATE_VERSION = 1
 YAW_STEPS = (-15.0, 0.0, 15.0)   # act_dict head decode (cu_yaw_step)
 PITCH_STEPS = (-10.0, 0.0, 10.0)
 OP_NAMES = (                     # blaze_core.h CU_OP_* order (op_trace cols)
@@ -89,9 +102,41 @@ class _BackendInfo(ctypes.Structure):
     ]
 
 
+class _SnapStack(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("item", ctypes.c_int), ("count", ctypes.c_int),
+                ("meta", ctypes.c_int)]
+
+
+class _SnapFurnace(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("active", ctypes.c_int), ("wx", ctypes.c_int),
+        ("wy", ctypes.c_int), ("wz", ctypes.c_int),
+        ("input", _SnapStack), ("fuel", _SnapStack),
+        ("output", _SnapStack), ("burn_time", ctypes.c_int),
+        ("current_burn_time", ctypes.c_int),
+        ("cook_time", ctypes.c_int), ("total_cook", ctypes.c_int),
+    ]
+
+
+class _SnapFurnaceState(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("magic", ctypes.c_char * 4), ("version", ctypes.c_uint),
+        ("n_furnaces", ctypes.c_uint),
+        ("active_furnace", ctypes.c_int),
+        ("furnaces", _SnapFurnace * 16),
+    ]
+
+
+if ctypes.sizeof(_SnapFurnaceState) != 1104:
+    raise RuntimeError("Python furnace snapshot ABI must be 1104 bytes")
+
+
 _METAL_OUTPUT = {
     "cam": 0, "depth": 1, "edge": 2, "scal": 3, "rew": 4,
-    "done": 5, "pose": 6, "status": 7,
+    "done": 5, "pose": 6, "status": 7, "inventory": 8,
 }
 
 
@@ -138,6 +183,23 @@ class VecBlaze:
         }
         self._mps_pending = False
         self.lib = ctypes.CDLL(so_path)
+        for symbol in ("blaze_abi_version", "blaze_action_width",
+                       "blaze_inventory_width", "blaze_save_snapshot",
+                       "blaze_snapshot_furnace_state"):
+            if not hasattr(self.lib, symbol):
+                raise RuntimeError(
+                    f"stale Blaze library missing {symbol}: {so_path}; rebuild")
+            getattr(self.lib, symbol).restype = ctypes.c_int
+        actual_abi = self.lib.blaze_abi_version()
+        actual_action = self.lib.blaze_action_width()
+        actual_inventory = self.lib.blaze_inventory_width()
+        if (actual_abi, actual_action, actual_inventory) != \
+                (ABI_VERSION, NACT, NINVENTORY):
+            raise RuntimeError(
+                "Blaze ABI mismatch: library reports "
+                f"version={actual_abi}, action_width={actual_action}, "
+                f"inventory_width={actual_inventory}; wrapper expects "
+                f"{ABI_VERSION}/{NACT}/{NINVENTORY}. Rebuild {so_path}")
         self.lib.blaze_create.restype = ctypes.c_void_p
         self.lib.blaze_create.argtypes = [ctypes.c_int, ctypes.c_int]
         self.lib.blaze_destroy.argtypes = [ctypes.c_void_p]
@@ -160,11 +222,18 @@ class VecBlaze:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p]
         self.lib.blaze_step_full.argtypes = \
-            self.lib.blaze_step.argtypes + [ctypes.c_void_p]
+            self.lib.blaze_step.argtypes + [ctypes.c_void_p] * 2
+        self.lib.blaze_observe_full.argtypes = [ctypes.c_void_p] + \
+            [ctypes.c_void_p] * 10
         self.lib.blaze_set_success_item.argtypes = [ctypes.c_void_p,
                                                     ctypes.c_int]
         self.lib.blaze_capture.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                            ctypes.c_int]
+        self.lib.blaze_save_snapshot.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.c_int]
+        self.lib.blaze_snapshot_furnace_state.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
         self.lib.blaze_op_count.restype = ctypes.c_int
         self.lib.blaze_op_trace.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         if hasattr(self.lib, "blaze_last_create_error"):
@@ -208,6 +277,8 @@ class VecBlaze:
                                     device=dev)
             self.status = torch.zeros((self.n, NSTATUS), dtype=torch.int32,
                                       device=dev)
+            self.inventory = torch.zeros(
+                (self.n, 36, 3), dtype=torch.int32, device=dev)
         elif self.backend == "metal":
             import numpy as np
             self.np = np
@@ -231,11 +302,14 @@ class VecBlaze:
                 "pose", ctypes.c_float, np.float32, (self.n, NPOSE))
             self._host_status = self._metal_array(
                 "status", ctypes.c_int32, np.int32, (self.n, NSTATUS))
+            self._host_inventory = self._metal_array(
+                "inventory", ctypes.c_int32, np.int32, (self.n, 36, 3))
             self.host_outputs = {
                 "cam": self._host_cam, "depth": self._host_depth,
                 "edge": self._host_edge, "scal": self._host_scal,
                 "rew": self._host_rew, "done": self._host_done,
                 "pose": self._host_pose, "status": self._host_status,
+                "inventory": self._host_inventory,
             }
             if self.output_device == "host":
                 self.cam, self.depth, self.edge = (
@@ -243,6 +317,7 @@ class VecBlaze:
                 self.scal, self.rew, self.done = (
                     self._host_scal, self._host_rew, self._host_done)
                 self.pose, self.status = self._host_pose, self._host_status
+                self.inventory = self._host_inventory
             else:
                 import torch
                 if not torch.backends.mps.is_available():
@@ -265,6 +340,8 @@ class VecBlaze:
                                         dtype=torch.float32, device=dev)
                 self.status = torch.empty((self.n, NSTATUS),
                                           dtype=torch.int32, device=dev)
+                self.inventory = torch.empty(
+                    (self.n, 36, 3), dtype=torch.int32, device=dev)
                 self._mps_copies = (
                     (self.cam, torch.from_numpy(self._host_cam)),
                     (self.depth, torch.from_numpy(self._host_depth)),
@@ -274,6 +351,7 @@ class VecBlaze:
                     (self.done, torch.from_numpy(self._host_done)),
                     (self.pose, torch.from_numpy(self._host_pose)),
                     (self.status, torch.from_numpy(self._host_status)),
+                    (self.inventory, torch.from_numpy(self._host_inventory)),
                 )
                 self._observation_bytes = sum(src.numel() * src.element_size()
                                               for _, src in self._mps_copies)
@@ -288,6 +366,7 @@ class VecBlaze:
             self.done = np.zeros(self.n, dtype=np.uint8)
             self.pose = np.zeros((self.n, NPOSE), dtype=np.float32)
             self.status = np.zeros((self.n, NSTATUS), dtype=np.int32)
+            self.inventory = np.zeros((self.n, 36, 3), dtype=np.int32)
 
     @staticmethod
     def _backend_from_path(path):
@@ -367,6 +446,68 @@ class VecBlaze:
         if slot == self.n_snaps:
             self.n_snaps += 1
 
+    def save_snapshot(self, slot, path):
+        """Atomically persist captured snapshot `slot` to `path`."""
+        slot = int(slot)
+        path = os.path.abspath(os.fspath(path))
+        if slot < 0 or slot >= self.n_snaps:
+            raise ValueError(f"snapshot slot out of range: {slot}")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = path + f".tmp.{os.getpid()}"
+        err = ctypes.create_string_buffer(512)
+        try:
+            r = self.lib.blaze_save_snapshot(
+                self.h, slot, os.fsencode(temporary), err, len(err))
+            if r != 0:
+                detail = err.value.decode(errors="replace")
+                raise RuntimeError(
+                    f"blaze_save_snapshot({slot}, {path!r}) failed: {detail}")
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def snapshot_furnace_state(self, slot):
+        """Exact v3 state captured in `slot`, for fail-closed bookkeeping.
+
+        This inspection API never changes an environment observation, action,
+        reward, or policy input. It lets curriculum persistence prove that a
+        consumed public fuel item remains in the exact serialized furnace
+        continuation state instead of treating an inventory high as present.
+        """
+        slot = int(slot)
+        if slot < 0 or slot >= self.n_snaps:
+            raise ValueError(f"snapshot slot out of range: {slot}")
+        state = _SnapFurnaceState()
+        r = self.lib.blaze_snapshot_furnace_state(
+            self.h, slot, ctypes.byref(state), ctypes.sizeof(state))
+        if r != 0 or bytes(state.magic) != b"BFST" \
+                or int(state.version) != FURNACE_STATE_VERSION \
+                or int(state.n_furnaces) != 16:
+            raise RuntimeError(
+                f"snapshot slot {slot} lacks exact v3 furnace state")
+
+        def stack(value):
+            return {"item": int(value.item), "count": int(value.count),
+                    "meta": int(value.meta)}
+
+        furnaces = []
+        for value in state.furnaces:
+            furnaces.append({
+                "active": bool(value.active),
+                "position": [int(value.wx), int(value.wy), int(value.wz)],
+                "input": stack(value.input), "fuel": stack(value.fuel),
+                "output": stack(value.output),
+                "burn_time": int(value.burn_time),
+                "current_burn_time": int(value.current_burn_time),
+                "cook_time": int(value.cook_time),
+                "total_cook": int(value.total_cook),
+            })
+        return {"snapshot_version": SNAPSHOT_VERSION,
+                "furnace_state_version": int(state.version),
+                "active_furnace": int(state.active_furnace),
+                "furnaces": furnaces}
+
     def op_trace(self):
         """Cumulative per-env op-trace counters as uint64 [N, CU_OP_N]
         (see blaze_core.h CU_OP_* order). Requires BLAZE_OP_TRACE=1 in the
@@ -419,8 +560,61 @@ class VecBlaze:
                 detail = f": {raw.decode(errors='replace')}" if raw else ""
             raise RuntimeError(f"blaze_reset failed{detail}")
 
+    def observe(self, mask=None):
+        """Emit current public observations without an action or game tick."""
+        m = None
+        if mask is not None:
+            if hasattr(mask, "detach"):
+                mask = mask.detach().cpu().tolist()
+            values = list(mask)
+            if len(values) != self.n:
+                raise ValueError(
+                    f"observe mask must have length {self.n}, got "
+                    f"{len(values)}")
+            if any(value != 0 and value != 1 for value in values):
+                raise ValueError("observe mask values must be 0 or 1")
+            bits = bytes(bytearray(int(value) for value in values))
+            m = ctypes.c_char_p(bits)
+        if self.backend == "metal" and self._mps_pending:
+            self.torch.mps.synchronize()
+            self.transfer_stats["observation_syncs"] += 1
+            self._mps_pending = False
+        if self.backend == "metal":
+            out = (self._host_cam, self._host_depth, self._host_edge,
+                   self._host_scal, self._host_rew, self._host_done,
+                   self._host_pose, self._host_status,
+                   self._host_inventory)
+        else:
+            out = (self.cam, self.depth, self.edge, self.scal, self.rew,
+                   self.done, self.pose, self.status, self.inventory)
+        r = self.lib.blaze_observe_full(
+            self.h, m, *[self._ptr(value) for value in out])
+        if r != 0:
+            detail = ""
+            if hasattr(self.lib, "blaze_last_error"):
+                raw = self.lib.blaze_last_error(self.h)
+                detail = f": {raw.decode(errors='replace')}" if raw else ""
+            raise RuntimeError(f"blaze_observe failed{detail}")
+        if self.backend == "metal" and self.output_device == "mps":
+            transfer_start = time.perf_counter()
+            with self.torch.no_grad():
+                for dst, src in self._mps_copies:
+                    dst.copy_(src, non_blocking=not self.synchronize_mps)
+            if self.synchronize_mps:
+                self.torch.mps.synchronize()
+                self.transfer_stats["observation_syncs"] += 1
+                self._mps_pending = False
+            else:
+                self._mps_pending = True
+            self.transfer_stats["observation_seconds"] += (
+                time.perf_counter() - transfer_start)
+            self.transfer_stats["observation_bytes"] += (
+                self._observation_bytes)
+        return (self.cam, self.depth, self.edge, self.scal, self.rew,
+                self.done, self.pose)
+
     def _expand_heads(self, a5):
-        """Legacy [N,5] act_dict head indices -> full float64 [N,13] rows,
+        """Legacy [N,5] act_dict head indices -> full float64 [N,15] rows,
         with the exact numeric decode the pre-port C core used (values are
         bit-identical: -15/0/15 deg yaw, -10/0/10 pitch, 0/1 flags,
         hotbar/craft -1, everything else 0)."""
@@ -451,6 +645,8 @@ class VecBlaze:
             full[:, 7] = a5[:, 4]
         full[:, 9] = -1.0    # hotbar: unchanged
         full[:, 10] = -1.0   # craft: none
+        full[:, 13] = -1.0   # inventory source: none
+        full[:, 14] = -1.0   # inventory destination: none
         return full
 
     def _validate_host_heads(self, actions):
@@ -498,6 +694,15 @@ class VecBlaze:
             raise ValueError("hotbar actions must be -1 or an integer in 0..8")
         if not np.isin(actions[:, 10], np.arange(-1, 13)).all():
             raise ValueError("craft actions must be -1 or an integer in 0..12")
+        source = actions[:, 13]
+        destination = actions[:, 14]
+        inactive = source == -1.0
+        active = (np.isin(source, np.arange(9, 36))
+                  & np.isin(destination, np.arange(0, 9)))
+        if not (inactive & (destination == -1.0) | active).all():
+            raise ValueError(
+                "inventory swap must be (-1,-1) or source 9..35 and "
+                "destination hotbar 0..8")
 
     def _validate_cuda_actions(self, actions):
         t = self.torch
@@ -524,11 +729,21 @@ class VecBlaze:
                      (craft == t.trunc(craft))))
         if not craft_ok.all().item():
             raise ValueError("craft actions must be -1 or an integer in 0..12")
+        source, destination = actions[:, 13], actions[:, 14]
+        inactive = (source == -1.0) & (destination == -1.0)
+        active = ((source >= 9.0) & (source <= 35.0)
+                  & (source == t.trunc(source))
+                  & (destination >= 0.0) & (destination <= 8.0)
+                  & (destination == t.trunc(destination)))
+        if not (inactive | active).all().item():
+            raise ValueError(
+                "inventory swap must be (-1,-1) or source 9..35 and "
+                "destination hotbar 0..8")
 
     def step(self, actions, repeat=4):
-        """actions: legacy int [N,5] head indices OR full float64 [N,12/13]
-        raw action rows (see module docstring; 12-wide rows are zero-padded
-        with smelt=0). cuda backend: torch tensor on this device; cpu
+        """actions: legacy int [N,5] heads or raw [N,12/13/15] rows.
+        Older rows are padded with smelt=0 and inventory swap disabled.
+        cuda backend: torch tensor on this device; cpu
         backend: numpy array (contiguous)."""
         if self.backend == "cuda":
             t = self.torch
@@ -536,17 +751,22 @@ class VecBlaze:
                 actions = t.as_tensor(actions)
             if actions.ndim != 2 or actions.shape[0] != self.n:
                 raise ValueError(
-                    f"actions must have shape [{self.n},5/12/13], got "
+                    f"actions must have shape [{self.n},5/12/13/15], got "
                     f"{tuple(actions.shape)}")
             if actions.shape[-1] == NHEADS:
                 actions = self._expand_heads(actions)
             elif actions.shape[-1] == NACT_LEGACY:
-                actions = t.cat([actions.double(), t.zeros(
-                    (actions.shape[0], NACT - NACT_LEGACY),
-                    dtype=t.float64, device=actions.device)], dim=1)
+                pad = t.tensor((0.0, -1.0, -1.0), dtype=t.float64,
+                               device=actions.device).expand(actions.shape[0], 3)
+                actions = t.cat([actions.double(), pad], dim=1)
+            elif actions.shape[-1] == NACT_PRE_INVENTORY:
+                pad = t.full((actions.shape[0], 2), -1.0,
+                             dtype=t.float64, device=actions.device)
+                actions = t.cat([actions.double(), pad], dim=1)
             elif actions.shape[-1] != NACT:
                 raise ValueError(
-                    f"actions width must be {NHEADS}, {NACT_LEGACY}, or "
+                    f"actions width must be {NHEADS}, {NACT_LEGACY}, "
+                    f"{NACT_PRE_INVENTORY}, or "
                     f"{NACT}, got {actions.shape[-1]}")
             actions = actions.to(self.cam.device, t.float64).contiguous()
             self._validate_cuda_actions(actions)
@@ -562,17 +782,23 @@ class VecBlaze:
             actions = self.np.asarray(actions)
             if actions.ndim != 2 or actions.shape[0] != self.n:
                 raise ValueError(
-                    f"actions must have shape [{self.n},5/12/13], got "
+                    f"actions must have shape [{self.n},5/12/13/15], got "
                     f"{actions.shape}")
             if actions.shape[-1] == NHEADS:
                 actions = self._expand_heads(actions)
             elif actions.shape[-1] == NACT_LEGACY:
                 actions = self.np.concatenate(
-                    [actions, self.np.zeros(
-                        (actions.shape[0], NACT - NACT_LEGACY))], axis=1)
+                    [actions, self.np.tile(
+                        self.np.array((0.0, -1.0, -1.0)),
+                        (actions.shape[0], 1))], axis=1)
+            elif actions.shape[-1] == NACT_PRE_INVENTORY:
+                actions = self.np.concatenate(
+                    [actions, self.np.full((actions.shape[0], 2), -1.0)],
+                    axis=1)
             elif actions.shape[-1] != NACT:
                 raise ValueError(
-                    f"actions width must be {NHEADS}, {NACT_LEGACY}, or "
+                    f"actions width must be {NHEADS}, {NACT_LEGACY}, "
+                    f"{NACT_PRE_INVENTORY}, or "
                     f"{NACT}, got {actions.shape[-1]}")
             actions = self.np.ascontiguousarray(actions,
                                                 dtype=self.np.float64)
@@ -590,10 +816,11 @@ class VecBlaze:
         if self.backend == "metal":
             out = (self._host_cam, self._host_depth, self._host_edge,
                    self._host_scal, self._host_rew, self._host_done,
-                   self._host_pose, self._host_status)
+                   self._host_pose, self._host_status,
+                   self._host_inventory)
         else:
             out = (self.cam, self.depth, self.edge, self.scal, self.rew,
-                   self.done, self.pose, self.status)
+                   self.done, self.pose, self.status, self.inventory)
         r = self.lib.blaze_step_full(
             self.h, act_ptr, repeat, *[self._ptr(x) for x in out])
         if r != 0:

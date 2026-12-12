@@ -155,6 +155,9 @@ typedef struct {
 /* ---- live furnace (GmRuntimeFurnace + FurnaceLive fields, runtime.h /
  * furnace_live.h). NOT part of .bsnp - bake contract: quiescent. ---- */
 #define CU_MAX_FURNACES 16      /* GM_RUNTIME_FURNACES */
+#if CU_MAX_FURNACES != BLAZE_SNAP_MAX_FURNACES
+#error "Blaze and .bsnp furnace capacities must match"
+#endif
 typedef struct {
     int active, wx, wy, wz;
     SRStack input, fuel, output;
@@ -953,6 +956,7 @@ MC_HD static inline void cu_harvest_drop(int block_id, int block_meta, int tool_
         case 17: *item = 17; *count = 1; *meta = block_meta & 3; break;
         case 49: *item = 49; *count = 1; break;
         case 56: *item = 264; *count = 1; break;
+        case 58: *item = 58; *count = 1; break;
         default: break;
     }
 }
@@ -2350,11 +2354,13 @@ MC_HD static inline int blaze_nearest_coal(const int coal[CU_NCOAL][3],
 }
 
 /* One trainer decision for one env: `repeat` game ticks with dyaw/dpitch
- * applied on sub-tick 0 only. a[13] = the FULL raw action vector, the same
+ * applied on sub-tick 0 only. a[15] = the FULL raw action vector, the same
  * layout as blaze_tick_raw: {forward, strafe, dyaw(deg), dpitch(deg), jump,
  * sneak, sprint, attack, use, hotbar(0..8 or -1), craft(rl_crafts index or
- * -1), interact(0/1), smelt(0/1)}. forward/strafe may be fractional.
- * craft/interact/smelt are PRE-tick protocol primitives: applied ONCE,
+ * -1), interact(0/1), smelt(0/1), inventory_source(9..35 or -1),
+ * inventory_hotbar(0..8 or -1)}. forward/strafe may be fractional.
+ * inventory-swap/craft/interact/smelt are PRE-tick protocol primitives:
+ * applied ONCE,
  * before sub-tick 0, in rl_mode order. The legacy 5-head trainer
  * actions are expanded to this layout by the Python wrapper (blaze.py) with
  * the exact old numeric decode, so trainer semantics are bit-identical.
@@ -2377,7 +2383,7 @@ MC_HD static inline int blaze_nearest_coal(const int coal[CU_NCOAL][3],
 MC_HD static inline int blaze_action_valid(const double *a) {
     int i;
     if (!a) return 0;
-    for (i = 0; i < 13; ++i)
+    for (i = 0; i < 15; ++i)
         if (!isfinite(a[i])) return 0;
     if (a[0] < -1.0 || a[0] > 1.0 || a[1] < -1.0 || a[1] > 1.0 ||
         a[2] < -(double)FLT_MAX || a[2] > (double)FLT_MAX ||
@@ -2393,6 +2399,30 @@ MC_HD static inline int blaze_action_valid(const double *a) {
         return 0;
     for (i = 11; i <= 12; ++i)
         if (a[i] != 0.0 && a[i] != 1.0) return 0;
+    if (a[13] == -1.0) {
+        if (a[14] != -1.0) return 0;
+    } else {
+        if (a[13] < 9.0 || a[13] > 35.0 ||
+            a[13] != (double)(int)a[13] ||
+            a[14] < 0.0 || a[14] > 8.0 ||
+            a[14] != (double)(int)a[14])
+            return 0;
+    }
+    return 1;
+}
+
+/* Survival-inventory primitive. Both slot indices are sampled by the policy;
+ * the environment only performs the requested legal main<->hotbar swap. It
+ * never searches by item id or chooses a destination on the agent's behalf. */
+MC_HD static inline int blaze_do_inventory_swap(Blaze *e, int source,
+                                                 int hotbar) {
+    ICStack tmp;
+    if (!e || source < 9 || source >= ISR_MAIN_SLOTS ||
+        hotbar < 0 || hotbar >= 9)
+        return 0;
+    tmp = e->pl.inv.main[source];
+    e->pl.inv.main[source] = e->pl.inv.main[hotbar];
+    e->pl.inv.main[hotbar] = tmp;
     return 1;
 }
 
@@ -2412,7 +2442,9 @@ MC_HD static inline int blaze_decision_begin(Blaze *e, const McSinTable *st,
     if (e->done) return 0;           /* done envs idle until reset */
 
     /* pre-tick protocol primitives, once per decision (rl_mode order:
-     * craft, then interact, then smelt) */
+     * explicit inventory swap, craft, interact, then smelt) */
+    if ((int)a[13] >= 0)
+        (void)blaze_do_inventory_swap(e, (int)a[13], (int)a[14]);
     if ((int)a[10] >= 0)
         (void)blaze_do_craft(e, (int)a[10], recipes, nrecipes);
     if ((int)a[11])
@@ -2653,16 +2685,33 @@ MC_HD static inline void blaze_fill_status(const Blaze *e, int *out) {
     out[22] = blaze_inv_count(e, 276);
 }
 
+/* Additional public inventory-layout observation. Progression remains the
+ * stable status23 ABI. This is 36 interleaved (item id, count, meta) triples
+ * in the exact survival main-inventory slot order: hotbar 0..8, backpack
+ * 9..35. For damageable tools, meta is the player-visible durability damage
+ * rendered by the HUD/inventory screen. */
+#define CU_INVENTORY_SLOTS ISR_MAIN_SLOTS
+#define CU_INVENTORY_FIELDS 3
+#define CU_INVENTORY_K (CU_INVENTORY_SLOTS * CU_INVENTORY_FIELDS)
+MC_HD static inline void blaze_fill_inventory(const Blaze *e, int *out) {
+    int i;
+    for (i = 0; i < CU_INVENTORY_SLOTS; ++i) {
+        ICStack stack = isr_get_stack(&e->pl.inv, i);
+        int empty = isr_is_empty(&stack);
+        out[i * CU_INVENTORY_FIELDS] = empty ? 0 : stack.item;
+        out[i * CU_INVENTORY_FIELDS + 1] = empty ? 0 : stack.count;
+        out[i * CU_INVENTORY_FIELDS + 2] = empty ? 0 : stack.meta;
+    }
+}
+
 /* =================== live env -> snapshot capture ========================= */
 
 /* Inverse of blaze_reset_scalar: serialize a live env's scalar state into an
  * RlSnapHead + item list (the region cells are copied separately by the
  * driver). Round-trip contract: blaze_reset_scalar(blaze_capture_head(e))
  * restores the exact double bits of pose/box/motion and every player_ctl
- * static that lives in the head. eat_ticks/eat_item and the live FURNACE
- * states are NOT representable in the head (bake contract: quiescent) -
- * envs holding food mid-bite or running a furnace lose that state on
- * capture; curriculum captures must be taken with no active furnace.
+ * static that lives in the head. eat_ticks/eat_item remain quiescent-only;
+ * live furnace state is serialized by blaze_capture_furnace_state below.
  * world_dirty is 0 (blaze has no scan cache). Returns n_items written. */
 MC_HD static inline int blaze_capture_head(const Blaze *e, RlSnapHead *h,
                                            RlSnapItem *items) {
@@ -2670,7 +2719,7 @@ MC_HD static inline int blaze_capture_head(const Blaze *e, RlSnapHead *h,
     memset(h, 0, sizeof *h);
     h->magic[0] = 'B'; h->magic[1] = 'S'; h->magic[2] = 'N';
     h->magic[3] = 'P';
-    h->version = 1;
+    h->version = BLAZE_SNAPSHOT_VERSION_V3;
     h->seed = e->seed;
     h->tick = e->tick;
     h->ox = e->ox; h->oz = e->oz;
@@ -2746,6 +2795,36 @@ MC_HD static inline int blaze_capture_head(const Blaze *e, RlSnapHead *h,
     h->rx0 = e->rx0; h->ry0 = e->ry0; h->rz0 = e->rz0;
     h->rnx = e->rnx; h->rny = e->rny; h->rnz = e->rnz;
     return n;
+}
+
+MC_HD static inline void blaze_capture_furnace_state(
+        const Blaze *e, RlSnapFurnaceState *out) {
+    int i;
+    memset(out, 0, sizeof *out);
+    out->magic[0] = 'B'; out->magic[1] = 'F'; out->magic[2] = 'S';
+    out->magic[3] = 'T';
+    out->version = BLAZE_FURNACE_STATE_VERSION;
+    out->n_furnaces = BLAZE_SNAP_MAX_FURNACES;
+    out->active_furnace = e->active_furnace;
+    for (i = 0; i < CU_MAX_FURNACES; ++i) {
+        const CuFurnace *src = &e->furnaces[i];
+        RlSnapFurnace *dst = &out->furnaces[i];
+        dst->active = src->active;
+        dst->wx = src->wx; dst->wy = src->wy; dst->wz = src->wz;
+        dst->input.item = src->input.item;
+        dst->input.count = src->input.count;
+        dst->input.meta = src->input.meta;
+        dst->fuel.item = src->fuel.item;
+        dst->fuel.count = src->fuel.count;
+        dst->fuel.meta = src->fuel.meta;
+        dst->output.item = src->output.item;
+        dst->output.count = src->output.count;
+        dst->output.meta = src->output.meta;
+        dst->burn_time = src->burn_time;
+        dst->current_burn_time = src->current_burn_time;
+        dst->cook_time = src->cook_time;
+        dst->total_cook = src->total_cook;
+    }
 }
 
 /* Raw sim state for divergence bisecting (blaze_debug_state ABI): doubles
@@ -2833,6 +2912,7 @@ MC_HD static inline void blaze_reset_bulk(Blaze *env, const u16 *cells_src,
 MC_HD static inline void blaze_reset_scalar(Blaze *env, const RlSnapHead *h,
                                             const RlSnapItem *items,
                                             unsigned nactive,
+                                            const RlSnapFurnaceState *furnace,
                                             const int *ore, int nore,
                                             const int *ore_xz,
                                             const int *cont, int ncont,
@@ -2897,15 +2977,32 @@ MC_HD static inline void blaze_reset_scalar(Blaze *env, const RlSnapHead *h,
     env->container_wx = h->container_wx; env->container_wy = h->container_wy;
     env->container_wz = h->container_wz;
 
-    /* furnace state is NOT in .bsnp (bake contract: quiescent, no active
-     * furnace) - the real env's --snapshot-in likewise restores with
-     * active_furnace == -1 and every furnace slot empty. */
+    /* v3 restores every live furnace slot and tick counter exactly. Legacy
+     * snapshots reach this path only when their region has no furnace, so a
+     * NULL state is an exact empty reset rather than fabricated continuation. */
     for (i = 0; i < CU_MAX_FURNACES; ++i) {
-        env->furnaces[i].active = 0;
-        env->furnaces[i].wx = env->furnaces[i].wy = env->furnaces[i].wz = 0;
-        cu_furnace_init(&env->furnaces[i]);
+        CuFurnace *dst = &env->furnaces[i];
+        if (furnace) {
+            const RlSnapFurnace *src = &furnace->furnaces[i];
+            dst->active = src->active;
+            dst->wx = src->wx; dst->wy = src->wy; dst->wz = src->wz;
+            dst->input = sr_mk(src->input.item, src->input.count,
+                               src->input.meta);
+            dst->fuel = sr_mk(src->fuel.item, src->fuel.count,
+                              src->fuel.meta);
+            dst->output = sr_mk(src->output.item, src->output.count,
+                                src->output.meta);
+            dst->burn_time = src->burn_time;
+            dst->current_burn_time = src->current_burn_time;
+            dst->cook_time = src->cook_time;
+            dst->total_cook = src->total_cook;
+        } else {
+            dst->active = 0;
+            dst->wx = dst->wy = dst->wz = 0;
+            cu_furnace_init(dst);
+        }
     }
-    env->active_furnace = -1;
+    env->active_furnace = furnace ? furnace->active_furnace : -1;
 
     env->pl.inv.current_item = h->hotbar_sel;
     for (i = 0; i < 37; ++i)
@@ -2970,13 +3067,14 @@ MC_HD static inline void blaze_reset_from_snapshot(Blaze *env, const RlSnapHead 
                                                    const RlSnapItem *items,
                                                    const u16 *cells_src,
                                                    unsigned nactive,
+                                                   const RlSnapFurnaceState *furnace,
                                                    const int *ore, int nore,
                                                    const int *ore_xz,
                                                    const int *cont, int ncont,
                                                    int success_item) {
     long i, nbulk;
-    blaze_reset_scalar(env, h, items, nactive, ore, nore, ore_xz, cont, ncont,
-                       success_item);
+    blaze_reset_scalar(env, h, items, nactive, furnace, ore, nore, ore_xz,
+                       cont, ncont, success_item);
     nbulk = cu_reset_bulk_count(env);
     for (i = 0; i < nbulk; ++i) blaze_reset_bulk(env, cells_src, i);
 }

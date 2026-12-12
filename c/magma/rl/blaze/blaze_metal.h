@@ -19,6 +19,7 @@ enum BlazeOutputKind {
     BLAZE_OUT_DONE,
     BLAZE_OUT_POSE,
     BLAZE_OUT_STATUS,
+    BLAZE_OUT_INVENTORY,
     BLAZE_OUT_COUNT
 };
 
@@ -47,6 +48,8 @@ const char *blaze_last_create_error(void);
 int blaze_get_backend_info(void *h, BlazeBackendInfo *out);
 void *blaze_output_ptr(void *h, int kind);
 size_t blaze_output_bytes(void *h, int kind);
+int blaze_snapshot_furnace_state(void *h, int slot, void *out,
+                                 int out_bytes);
 
 #ifdef __cplusplus
 }

@@ -258,6 +258,7 @@ static void harvest_drop(int block_id, int block_meta, int tool_id,int wx,int wy
         case 49: *item = 49; *count = 1; break; /* obsidian */
         case 54: *item = 54; *count = 1; break; /* chest block item */
         case 56: *item = 264; *count = 1; break;/* diamond ore -> diamond */
+        case 58: *item = 58; *count = 1; break; /* crafting table -> table */
         default: break;
     }
 }

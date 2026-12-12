@@ -58,26 +58,72 @@ static int snap_coordinates_safe(const RlSnapHead *h) {
            snap_window_origin_safe(h->oz);
 }
 
+static int snap_stack_valid(const RlSnapStack *s) {
+    if (s->count < 0 || s->count > 64 || s->item < 0 || s->meta < 0)
+        return 0;
+    return s->count != 0 || (s->item == 0 && s->meta == 0);
+}
+
+static int snap_furnace_state_valid(const RlSnapHead *h,
+                                    const RlSnapFurnaceState *s) {
+    unsigned i;
+    if (memcmp(s->magic, "BFST", 4) != 0 ||
+        s->version != BLAZE_FURNACE_STATE_VERSION ||
+        s->n_furnaces != BLAZE_SNAP_MAX_FURNACES ||
+        s->active_furnace < -1 ||
+        s->active_furnace >= BLAZE_SNAP_MAX_FURNACES)
+        return 0;
+    if ((h->container == 2) != (s->active_furnace >= 0)) return 0;
+    for (i = 0; i < s->n_furnaces; ++i) {
+        const RlSnapFurnace *f = &s->furnaces[i];
+        if ((f->active != 0 && f->active != 1) ||
+            !snap_stack_valid(&f->input) ||
+            !snap_stack_valid(&f->fuel) ||
+            !snap_stack_valid(&f->output) ||
+            f->burn_time < 0 || f->current_burn_time < 0 ||
+            f->cook_time < 0 || f->total_cook < 0 ||
+            f->burn_time > (1 << 24) ||
+            f->current_burn_time > (1 << 24) ||
+            f->cook_time > (1 << 24) || f->total_cook > (1 << 24))
+            return 0;
+    }
+    if (s->active_furnace >= 0) {
+        const RlSnapFurnace *f = &s->furnaces[s->active_furnace];
+        if (!f->active || f->wx != h->container_wx ||
+            f->wy != h->container_wy || f->wz != h->container_wz)
+            return 0;
+    }
+    return 1;
+}
+
 int blaze_snapshot_load(const char *path, CuSnapshot *out,
                         char *err, int err_cap) {
     FILE *f;
     size_t vol;
-    unsigned i;
+    unsigned i, total, active;
 
     memset(out, 0, sizeof *out);
     f = fopen(path, "rb");
     if (!f) return snap_fail(err, err_cap, "cannot open", path);
     if (fread(&out->head, sizeof out->head, 1, f) != 1 ||
-        memcmp(out->head.magic, "BSNP", 4) != 0 || out->head.version != 1) {
+        memcmp(out->head.magic, "BSNP", 4) != 0 ||
+        (out->head.version != BLAZE_SNAPSHOT_VERSION_V1 &&
+         out->head.version != BLAZE_SNAPSHOT_VERSION_V2 &&
+         out->head.version != BLAZE_SNAPSHOT_VERSION_V3)) {
         fclose(f);
         return snap_fail(err, err_cap, "bad .bsnp header", path);
     }
-    if (out->head.n_items > BLAZE_FILE_MAX_ITEMS ||
+    total = blaze_snapshot_file_total(&out->head);
+    active = blaze_snapshot_file_active(&out->head);
+    if (total > BLAZE_SNAP_MAX_ITEMS || active > BLAZE_FILE_MAX_ITEMS ||
+        active > total || total - active >
+            BLAZE_SNAP_MAX_ITEMS - BLAZE_FILE_MAX_ITEMS ||
         !snap_checked_volume(&out->head, &vol)) {
         fclose(f);
         return snap_fail(err, err_cap, "implausible .bsnp counts", path);
     }
-    out->nactive = out->head.n_items;
+    out->head.n_items = total;  /* normalized in-memory representation */
+    out->nactive = active;
     if (!snap_coordinates_safe(&out->head)) {
         fclose(f);
         return snap_fail(err, err_cap, "implausible .bsnp coordinates", path);
@@ -123,6 +169,17 @@ int blaze_snapshot_load(const char *path, CuSnapshot *out,
             }
         }
     }
+    if (out->head.version == BLAZE_SNAPSHOT_VERSION_V3) {
+        if (fread(&out->furnace, sizeof out->furnace, 1, f) != 1 ||
+            !snap_furnace_state_valid(&out->head, &out->furnace)) {
+            free(out->cells); out->cells = NULL;
+            free(out->coal); out->coal = NULL;
+            fclose(f);
+            return snap_fail(err, err_cap,
+                             "missing/invalid v3 furnace state", path);
+        }
+        out->has_furnace_state = 1;
+    }
     fclose(f);
 
     /* Normalize legacy and current files to the real scan's x/z/y-desc order
@@ -150,6 +207,22 @@ int blaze_snapshot_load(const char *path, CuSnapshot *out,
     }
 
     out->has_liquid = 0;
+    {
+        int legacy_furnace = 0;
+        for (i = 0; (size_t)i < vol; ++i) {
+            int id = out->cells[i] >> 4;
+            if (id == 61 || id == 62) legacy_furnace = 1;
+        }
+        if (!out->has_furnace_state &&
+            (legacy_furnace || out->head.container == 2)) {
+            free(out->cells); out->cells = NULL;
+            free(out->coal); out->coal = NULL;
+            free(out->xz_off); out->xz_off = NULL;
+            return snap_fail(err, err_cap,
+                             "legacy snapshot has furnace without v3 state",
+                             path);
+        }
+    }
     for (i = 0; (size_t)i < vol; ++i) {
         int id = out->cells[i] >> 4;
         if (id >= 8 && id <= 11) { out->has_liquid = 1; break; }
@@ -166,6 +239,53 @@ int blaze_snapshot_load(const char *path, CuSnapshot *out,
                                  BLAZE_SNAP_MAX_CONT)
         : -1;
     if (out->ncont < 0) { free(out->cont); out->cont = NULL; }
+    return 1;
+}
+
+int blaze_snapshot_save(const char *path, const CuSnapshot *snap,
+                        char *err, int err_cap) {
+    FILE *f;
+    RlSnapHead file_head;
+    size_t vol;
+    unsigned ncoal;
+    int failed = 0;
+    if (!path || !snap || !snap->cells ||
+        memcmp(snap->head.magic, "BSNP", 4) != 0 ||
+        (snap->head.version != BLAZE_SNAPSHOT_VERSION_V1 &&
+         snap->head.version != BLAZE_SNAPSHOT_VERSION_V2 &&
+         snap->head.version != BLAZE_SNAPSHOT_VERSION_V3) ||
+        !snap->has_furnace_state ||
+        !snap_furnace_state_valid(&snap->head, &snap->furnace) ||
+        snap->head.n_items > BLAZE_SNAP_MAX_ITEMS ||
+        snap->nactive > BLAZE_FILE_MAX_ITEMS ||
+        snap->nactive > snap->head.n_items ||
+        snap->head.n_items - snap->nactive >
+            BLAZE_SNAP_MAX_ITEMS - BLAZE_FILE_MAX_ITEMS ||
+        !snap_checked_volume(&snap->head, &vol) ||
+        !snap_coordinates_safe(&snap->head) ||
+        snap->ncoal > vol || (snap->ncoal && !snap->coal))
+        return snap_fail(err, err_cap, "cannot serialize snapshot", path);
+    f = fopen(path, "wb");
+    if (!f) return snap_fail(err, err_cap, "cannot create", path);
+    file_head = snap->head;
+    file_head.version = BLAZE_SNAPSHOT_VERSION_V3;
+    file_head.n_items = blaze_snapshot_pack_items(
+        snap->nactive, snap->head.n_items);
+    ncoal = snap->ncoal;
+    failed |= fwrite(&file_head, sizeof file_head, 1, f) != 1;
+    failed |= snap->head.n_items &&
+        fwrite(snap->items, sizeof snap->items[0], snap->head.n_items, f) !=
+            snap->head.n_items;
+    failed |= fwrite(snap->cells, sizeof snap->cells[0], vol, f) != vol;
+    failed |= fwrite(&ncoal, sizeof ncoal, 1, f) != 1;
+    failed |= ncoal &&
+        fwrite(snap->coal, 3 * sizeof snap->coal[0], ncoal, f) != ncoal;
+    failed |= fwrite(&snap->furnace, sizeof snap->furnace, 1, f) != 1;
+    failed |= fclose(f) != 0;
+    if (failed) {
+        remove(path);
+        return snap_fail(err, err_cap, "cannot write", path);
+    }
     return 1;
 }
 

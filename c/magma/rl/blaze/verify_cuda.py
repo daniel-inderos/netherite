@@ -29,7 +29,7 @@ game per verify_cpu.py --chain) - one loop covers both the CPU==CUDA chain
 gate and the 64-identical-lanes cross-env-interference check.
 
 --mixed: big-N FULL-action gate: N (default 2048) on the 13 *_t0.bsnp
-snapshots round-robin, 250 decisions of seeded random full 12-double action
+snapshots round-robin, 250 decisions of seeded random full 15-double action
 rows (continuous dyaw/dpitch, fractional forward, strafe/sneak/sprint, and
 occasional use/hotbar/craft/interact), 64 exact CPU replica lanes compared
 bitwise per decision. No mid-run resets (done envs idle).
@@ -160,7 +160,8 @@ class Cmp:
     def compare(self, d, cpu, cuda, lanes=None):
         """cpu/cuda: dicts of numpy arrays. lanes: cuda lane indices matching
         cpu rows (None = 1:1). Returns False and records first failure."""
-        for name in ("cam", "depth", "edge", "pose", "done", "rew", "scal"):
+        for name in ("cam", "depth", "edge", "pose", "done", "rew", "scal",
+                     "status", "inventory"):
             a = cpu[name]
             b = cuda[name] if lanes is None else cuda[name][lanes]
             if name in self.exact_fields:
@@ -282,7 +283,8 @@ def run_big(args):
     if ok:
         h = hashlib.sha256()
         b = outputs(cuda)
-        for name in ("cam", "depth", "edge", "scal", "rew", "done", "pose"):
+        for name in ("cam", "depth", "edge", "scal", "rew", "done", "pose",
+                     "status", "inventory"):
             h.update(b[name].tobytes())
         ndone = int((b["done"] != 0).sum())
         print(f"final full-batch sha256: {h.hexdigest()}  "
@@ -307,12 +309,13 @@ def _raw_abi(env):
 
 
 def _raw_act(act):
-    return (ctypes.c_double * 13)(
+    return (ctypes.c_double * 15)(
         act.get("forward", 0), act.get("strafe", 0), act.get("dyaw", 0),
         act.get("dpitch", 0), act.get("jump", 0), act.get("sneak", 0),
         act.get("sprint", 0), act.get("attack", 0), act.get("use", 0),
         act.get("hotbar", -1), act.get("craft", -1), act.get("interact", 0),
-        act.get("smelt", 0))
+        act.get("smelt", 0), act.get("inventory_source", -1),
+        act.get("inventory_hotbar", -1))
 
 
 def run_chain(args, iron=False):
@@ -405,7 +408,8 @@ def run_mixed(args):
     if ok:
         h = hashlib.sha256()
         b = outputs(cuda)
-        for name in ("cam", "depth", "edge", "scal", "rew", "done", "pose"):
+        for name in ("cam", "depth", "edge", "scal", "rew", "done", "pose",
+                     "status", "inventory"):
             h.update(b[name].tobytes())
         ndone = int((b["done"] != 0).sum())
         print(f"final full-batch sha256: {h.hexdigest()}  "
@@ -479,7 +483,8 @@ def run_bench(args):
     def rand_actions_full():
         def ri(hi):
             return torch.randint(0, hi, (n,), generator=g)
-        a = torch.zeros((n, 13), dtype=torch.float64)
+        a = torch.zeros((n, 15), dtype=torch.float64)
+        a[:, 13:15] = -1.0
         a[:, 0] = torch.tensor((0.0, 0.5, 1.0, 1.0))[ri(4)]
         a[:, 1] = torch.tensor((-1.0, 0.0, 0.0, 1.0))[ri(4)]
         a[:, 2] = (ri(61) - 30) * 0.5
@@ -494,6 +499,10 @@ def run_bench(args):
         cv = ri(96)
         a[:, 10] = torch.where(cv < 6, cv.double(), torch.tensor(-1.0))
         a[:, 11] = (ri(32) == 0).double()
+        swap = ri(32) == 0
+        a[:, 13] = torch.where(swap, (ri(27) + 9).double(),
+                               torch.tensor(-1.0))
+        a[:, 14] = torch.where(swap, ri(9).double(), torch.tensor(-1.0))
         return a.to(dev)
 
     rand_actions = rand_actions_full if args.t0 else rand_actions_5h

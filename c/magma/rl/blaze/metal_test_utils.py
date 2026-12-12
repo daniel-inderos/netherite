@@ -62,6 +62,36 @@ class RlSnapItem(ctypes.Structure):
 assert ctypes.sizeof(RlSnapItem) == 76
 
 
+class RlSnapStack(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("item", ctypes.c_int), ("count", ctypes.c_int),
+                ("meta", ctypes.c_int)]
+
+
+class RlSnapFurnace(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("active", ctypes.c_int), ("wx", ctypes.c_int),
+        ("wy", ctypes.c_int), ("wz", ctypes.c_int),
+        ("input", RlSnapStack), ("fuel", RlSnapStack),
+        ("output", RlSnapStack), ("burn_time", ctypes.c_int),
+        ("current_burn_time", ctypes.c_int), ("cook_time", ctypes.c_int),
+        ("total_cook", ctypes.c_int),
+    ]
+
+
+class RlSnapFurnaceState(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("magic", ctypes.c_char * 4), ("version", ctypes.c_uint),
+        ("n_furnaces", ctypes.c_uint), ("active_furnace", ctypes.c_int),
+        ("furnaces", RlSnapFurnace * 16),
+    ]
+
+
+assert ctypes.sizeof(RlSnapFurnaceState) == 1104
+
+
 def _idx(x, y, z, ny, nz):
     return (x * ny + y) * nz + z
 
@@ -113,6 +143,44 @@ def write_synthetic_snapshot(path, nx=16, ny=32, nz=16):
         f.write(struct.pack("<I", len(coal)))
         for xyz in coal:
             f.write(struct.pack("<iii", *xyz))
+    return os.fspath(path)
+
+
+def write_furnace_v3_snapshot(path):
+    """Closed placed furnace with public ore+coal and exact empty v3 TE state."""
+    base = write_synthetic_snapshot(path)
+    raw = bytearray(open(base, "rb").read())
+    h = RlSnapHead.from_buffer(raw)
+    cells = np.frombuffer(raw, dtype="<u2", count=h.rnx * h.rny * h.rnz,
+                          offset=ctypes.sizeof(RlSnapHead))
+    cells[_idx(8, 4, 9, h.rny, h.rnz)] = 61 << 4
+    h.version = 3
+    h.n_items = 0
+    h.inv[0][:] = (15, 1, 0)
+    h.inv[1][:] = (263, 1, 0)
+    h.hotbar_sel = 0
+    state = RlSnapFurnaceState()
+    state.magic = b"BFST"
+    state.version = 1
+    state.n_furnaces = 16
+    state.active_furnace = -1
+    del cells, h
+    raw.extend(bytes(state))
+    with open(path, "wb") as f:
+        f.write(raw)
+    return os.fspath(path)
+
+
+def write_legacy_furnace_snapshot(path):
+    """Deliberately invalid v1 furnace world with no serializable TE state."""
+    base = write_synthetic_snapshot(path)
+    raw = bytearray(open(base, "rb").read())
+    h = RlSnapHead.from_buffer(raw)
+    cells = np.frombuffer(raw, dtype="<u2", count=h.rnx * h.rny * h.rnz,
+                          offset=ctypes.sizeof(RlSnapHead))
+    cells[_idx(8, 4, 9, h.rny, h.rnz)] = 61 << 4
+    with open(path, "wb") as f:
+        f.write(raw)
     return os.fspath(path)
 
 
@@ -169,6 +237,33 @@ def write_overflow_snapshot(path):
     return os.fspath(path)
 
 
+def write_inventory_swap_snapshot(path):
+    """Snapshot with distinct public hotbar/backpack stacks for swap gates."""
+    base = write_synthetic_snapshot(path)
+    raw = bytearray(open(base, "rb").read())
+    h = RlSnapHead.from_buffer(raw)
+    h.inv[0][:] = (278, 1, 0)
+    h.inv[9][:] = (61, 1, 0)
+    h.hotbar_sel = 0
+    with open(path, "wb") as f:
+        f.write(raw)
+    return os.fspath(path)
+
+
+def write_table_harvest_snapshot(path):
+    """Public scene with a reachable crafting table one block in front."""
+    base = write_synthetic_snapshot(path)
+    raw = bytearray(open(base, "rb").read())
+    h = RlSnapHead.from_buffer(raw)
+    cells = np.frombuffer(raw, dtype="<u2", count=h.rnx * h.rny * h.rnz,
+                          offset=ctypes.sizeof(RlSnapHead))
+    cells[_idx(8, 4, 9, h.rny, h.rnz)] = 58 << 4
+    h.pitch = 48.0
+    with open(path, "wb") as f:
+        f.write(raw)
+    return os.fspath(path)
+
+
 def action_tape(n_envs, decision, full=False):
     """Deterministic, bounded actions that exercise movement and all flags."""
     i = np.arange(n_envs, dtype=np.int64)
@@ -180,7 +275,8 @@ def action_tape(n_envs, decision, full=False):
         a[:, 3] = ((i + 2 * decision) % 11) == 0
         a[:, 4] = ((i * 3 + decision) % 5) == 0
         return a
-    a = np.zeros((n_envs, 13), dtype=np.float64)
+    a = np.zeros((n_envs, 15), dtype=np.float64)
+    a[:, 13:15] = -1.0
     a[:, 0] = (((i + decision) % 3) - 1) * 0.5
     a[:, 1] = (((i * 2 + decision) % 3) - 1) * 0.25
     a[:, 2] = (((i + decision) % 5) - 2) * 3.0

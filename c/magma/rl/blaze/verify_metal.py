@@ -16,11 +16,14 @@ import numpy as np
 from blaze import CPU_SO, METAL_DYLIB, VecBlaze
 from metal_test_utils import (RlSnapHead, action_tape,
                               write_dense_coal_snapshot,
+                              write_inventory_swap_snapshot,
                               write_overflow_snapshot,
-                              write_synthetic_snapshot)
+                              write_synthetic_snapshot,
+                              write_table_harvest_snapshot)
 
 
-FIELDS = ("cam", "depth", "edge", "scal", "rew", "done", "pose", "status")
+FIELDS = ("cam", "depth", "edge", "scal", "rew", "done", "pose", "status",
+          "inventory")
 OP_CRAFT, OP_INTERACT, OP_SMELT = 9, 10, 11
 
 
@@ -47,12 +50,13 @@ def compare(cpu, metal, label):
 
 
 def raw_action(act):
-    return (ctypes.c_double * 13)(
+    return (ctypes.c_double * 15)(
         act.get("forward", 0), act.get("strafe", 0), act.get("dyaw", 0),
         act.get("dpitch", 0), act.get("jump", 0), act.get("sneak", 0),
         act.get("sprint", 0), act.get("attack", 0), act.get("use", 0),
         act.get("hotbar", -1), act.get("craft", -1),
-        act.get("interact", 0), act.get("smelt", 0))
+        act.get("interact", 0), act.get("smelt", 0),
+        act.get("inventory_source", -1), act.get("inventory_hotbar", -1))
 
 
 def configure_raw(env):
@@ -128,8 +132,9 @@ def committed_chain_gate(snapshot, actions_path, device=0):
                 f"frames={edge_frames}, max_per_frame={edge_max}, "
                 f"first={first_edge}")
 
-        noop = np.zeros((1, 13), dtype=np.float64)
+        noop = np.zeros((1, 15), dtype=np.float64)
         noop[:, 9:11] = -1
+        noop[:, 13:15] = -1
         cpu.step(noop, repeat=1)
         metal.step(noop, repeat=1)
         for name in ("status", "pose", "rew", "done"):
@@ -163,6 +168,37 @@ def setup_pair(n, snapshot, device=0):
         env.assign(np.zeros(n, dtype=np.int32))
         env.reset()
     return cpu, metal
+
+
+def reset_observe_gate(snapshot, device=0):
+    """Reset observation is exact, masked, and advances no game state."""
+    cpu, metal = setup_pair(3, snapshot, device=device)
+    try:
+        cpu.observe(); metal.observe()
+        compare(cpu, metal, "reset-observe/all")
+        first = {name: np.asarray(getattr(cpu, name)).copy()
+                 for name in FIELDS}
+        cpu.observe(); metal.observe()
+        compare(cpu, metal, "reset-observe/repeat")
+        for name in FIELDS:
+            fail_mismatch(f"reset-observe/no-tick/{name}", first[name],
+                          getattr(cpu, name))
+
+        actions = action_tape(3, 2, full=True)
+        cpu.step(actions, repeat=2); metal.step(actions, repeat=2)
+        before = {name: np.asarray(getattr(cpu, name)).copy()
+                  for name in FIELDS}
+        mask = np.array([1, 0, 1], dtype=np.uint8)
+        cpu.reset(mask); metal.reset(mask)
+        cpu.observe(mask); metal.observe(mask)
+        compare(cpu, metal, "reset-observe/masked")
+        keep = mask == 0
+        for name in FIELDS:
+            fail_mismatch(f"reset-observe/unmasked/{name}", before[name][keep],
+                          np.asarray(getattr(cpu, name))[keep])
+        print("reset observe: CPU==Metal exact, no tick, masked lanes preserved PASS")
+    finally:
+        cpu.close(); metal.close()
 
 
 def parity_run(n, decisions, snapshot, stream="mixed", capture=True, device=0):
@@ -213,8 +249,9 @@ def full_action_op_gate(snapshot, device=0):
     cpu = metal = None
     try:
         cpu, metal = setup_pair(1, snapshot, device=device)
-        actions = np.zeros((1, 13), dtype=np.float64)
+        actions = np.zeros((1, 15), dtype=np.float64)
         actions[:, 9:11] = -1.0
+        actions[:, 13:15] = -1.0
         actions[0, 10] = 0.0
         actions[0, 11] = 1.0
         actions[0, 12] = 1.0
@@ -240,6 +277,60 @@ def full_action_op_gate(snapshot, device=0):
             os.environ.pop("BLAZE_OP_TRACE", None)
         else:
             os.environ["BLAZE_OP_TRACE"] = old_trace
+
+
+def inventory_swap_gate(temp_dir, device=0):
+    """The sampled source/destination swap and public layout are exact."""
+    snapshot = write_inventory_swap_snapshot(
+        os.path.join(temp_dir, "inventory-swap.bsnp"))
+    cpu, metal = setup_pair(1, snapshot, device=device)
+    try:
+        cpu.observe(); metal.observe()
+        compare(cpu, metal, "inventory-swap/observe")
+        layout = np.asarray(cpu.inventory)[0]
+        sources = np.flatnonzero(layout[9:, 1] > 0) + 9
+        if not len(sources):
+            raise AssertionError("overflow fixture did not populate backpack")
+        source, destination = int(sources[0]), 0
+        before_source = layout[source].copy()
+        before_destination = layout[destination].copy()
+        action = np.zeros((1, 15), dtype=np.float64)
+        action[:, 9:11] = -1
+        action[:, 13] = source
+        action[:, 14] = destination
+        cpu.step(action, repeat=1); metal.step(action, repeat=1)
+        compare(cpu, metal, "inventory-swap/step")
+        after = np.asarray(cpu.inventory)[0]
+        fail_mismatch("inventory-swap/source", before_destination,
+                      after[source])
+        fail_mismatch("inventory-swap/destination", before_source,
+                      after[destination])
+        print("inventory swap: sampled source/destination and public layout PASS")
+    finally:
+        cpu.close(); metal.close()
+
+
+def table_harvest_gate(temp_dir, device=0):
+    """A legally broken table becomes a pickup item on CPU and Metal."""
+    snapshot = write_table_harvest_snapshot(
+        os.path.join(temp_dir, "table-harvest.bsnp"))
+    cpu, metal = setup_pair(1, snapshot, device=device)
+    try:
+        action = np.zeros((1, 15), dtype=np.float64)
+        action[:, 9:11] = -1
+        action[:, 13:15] = -1
+        action[:, 7] = 1
+        for tick in range(120):
+            cpu.step(action, repeat=1); metal.step(action, repeat=1)
+            compare(cpu, metal, f"table-harvest/{tick}")
+            if int(cpu.status[0, 4]) == 1:
+                break
+        if int(cpu.status[0, 4]) != 1:
+            raise AssertionError(
+                "broken crafting table did not become a recoverable table item")
+        print("table harvest: normal drop and pickup CPU==Metal exact PASS")
+    finally:
+        cpu.close(); metal.close()
 
 
 def long_horizon_regression_gates(temp_dir, device=0):
@@ -272,8 +363,9 @@ def long_horizon_regression_gates(temp_dir, device=0):
         os.path.join(temp_dir, "item-overflow.bsnp"))
     cpu, metal = setup_pair(1, overflow, device=device)
     try:
-        action = np.zeros((1, 13), dtype=np.float64)
+        action = np.zeros((1, 15), dtype=np.float64)
         action[:, 9:11] = -1
+        action[:, 13:15] = -1
         action[:, 0] = 1
         action[:, 7] = 1
         for tick in range(40):
@@ -499,11 +591,18 @@ def error_gate(snapshot, temp_dir, device=0):
             bad_actions.append(np.zeros((1, 7), dtype=np.float64))
             for column, value in ((0, np.nan), (2, np.inf), (0, 1.5),
                                   (4, 0.5), (9, 9.0), (10, 13.0),
+                                  (13, 8.0), (13, 36.0), (14, 0.0),
                                   (2, float(np.finfo(np.float32).max) * 2.0)):
-                row = np.zeros((1, 13), dtype=np.float64)
+                row = np.zeros((1, 15), dtype=np.float64)
                 row[:, 9:11] = -1.0
+                row[:, 13:15] = -1.0
                 row[0, column] = value
                 bad_actions.append(row)
+            bad_destination = np.zeros((1, 15), dtype=np.float64)
+            bad_destination[:, 9:11] = -1.0
+            bad_destination[:, 13] = 9.0
+            bad_destination[:, 14] = 9.0
+            bad_actions.append(bad_destination)
             bad_actions.extend((
                 np.array([[3, 1, 0, 0, 0]], dtype=np.int64),
                 np.array([[1, 1, 2, 0, 0]], dtype=np.int64),
@@ -513,12 +612,13 @@ def error_gate(snapshot, temp_dir, device=0):
                     f"{backend} action case {i}",
                     lambda actions=actions: env.step(actions, repeat=1))
 
-            raw = np.zeros((1, 13), dtype=np.float64)
+            raw = np.zeros((1, 15), dtype=np.float64)
             raw[:, 9:11] = -1.0
+            raw[:, 13:15] = -1.0
             raw[0, 4] = np.nan
             rc = env.lib.blaze_step_full(
                 env.h, ctypes.c_void_p(raw.ctypes.data), 1,
-                None, None, None, None, None, None, None, None)
+                None, None, None, None, None, None, None, None, None)
             if rc == 0:
                 raise AssertionError(
                     f"{backend} C ABI accepted non-finite raw action")
@@ -559,6 +659,7 @@ def main():
             benchmark(snapshot, args.n, args.decisions, device=args.device)
             return
         decisions = 1 if args.camera_only else (4 if args.quick else args.decisions)
+        reset_observe_gate(snapshot, device=args.device)
         n = min(args.n, 3) if args.quick else args.n
         streams = ("default",) if args.camera_only else (
             ("default", "chain", "mixed") if args.stream == "all" else
@@ -594,6 +695,8 @@ def main():
                       f"decisions={decisions}, sha256={digest}")
         if not args.camera_only:
             full_action_op_gate(snapshot, device=args.device)
+            inventory_swap_gate(td, device=args.device)
+            table_harvest_gate(td, device=args.device)
         repeats = 3
         digests = [metal_digest(n, decisions, snapshot, device=args.device)
                    for _ in range(repeats)]

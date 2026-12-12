@@ -24,7 +24,8 @@
 #include "blaze_metal_shared.h"
 
 #define BLAZE_MAX_SNAPS 128
-#define BLAZE_ACT_HEADS 13
+#define BLAZE_ACT_HEADS 15
+#define BLAZE_ABI_VERSION 6
 
 using BmClock = std::chrono::steady_clock;
 
@@ -60,11 +61,11 @@ struct MetalVec {
     id<MTLBuffer> window_b = nil, cand_b = nil, cont_b = nil, blocks_b = nil;
     id<MTLBuffer> ops_b = nil, desc_b = nil, params_b = nil, sin_b = nil;
     id<MTLBuffer> scal_b = nil, rew_b = nil, done_b = nil, pose_b = nil;
-    id<MTLBuffer> status_b = nil;
+    id<MTLBuffer> status_b = nil, inventory_b = nil;
 
     float *scal = nullptr, *rew = nullptr, *pose = nullptr;
     u8 *done = nullptr;
-    int *status = nullptr;
+    int *status = nullptr, *inventory = nullptr;
     BmCameraDesc *desc = nullptr;
     BmCameraParams *params = nullptr;
 
@@ -269,6 +270,8 @@ static bool bm_alloc_fixed(MetalVec *v) {
     BM_ALLOC(done_b, u8, v->n, "done flags");
     BM_ALLOC(pose_b, float, (size_t)v->n * 5, "poses");
     BM_ALLOC(status_b, int, (size_t)v->n * CU_STATUS_K, "status observations");
+    BM_ALLOC(inventory_b, int, (size_t)v->n * CU_INVENTORY_K,
+             "inventory observations");
 #undef BM_ALLOC
 
     v->envs = (Blaze *)v->envs_b.contents;
@@ -288,6 +291,7 @@ static bool bm_alloc_fixed(MetalVec *v) {
     v->done = (u8 *)v->done_b.contents;
     v->pose = (float *)v->pose_b.contents;
     v->status = (int *)v->status_b.contents;
+    v->inventory = (int *)v->inventory_b.contents;
 
     memset(v->envs, 0, (size_t)v->n * sizeof *v->envs);
     memset(v->assign, 0xff, (size_t)v->n * sizeof *v->assign);
@@ -418,30 +422,43 @@ static bool bm_render(MetalVec *v, int selected) {
 static void bm_reset_one(MetalVec *v, int i) {
     const CuSnapshot *s = &v->snaps[v->assign[i]];
     blaze_reset_from_snapshot(&v->envs[i], &s->head, s->items, s->cells,
-                              s->nactive, s->coal, (int)s->ncoal, s->xz_off,
-                              s->cont, s->ncont, v->success_item);
+                              s->nactive,
+                              s->has_furnace_state ? &s->furnace : nullptr,
+                              s->coal, (int)s->ncoal, s->xz_off, s->cont,
+                              s->ncont, v->success_item);
 }
 
-static void bm_copy_outputs(MetalVec *v, unsigned short *cam,
+static void bm_copy_lanes(void *dst, const void *src, size_t lane_bytes,
+                          int n, const unsigned char *mask) {
+    if (!dst || dst == src) return;
+    if (!mask) {
+        memcpy(dst, src, (size_t)n * lane_bytes);
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!mask[i]) continue;
+        memcpy((unsigned char *)dst + (size_t)i * lane_bytes,
+               (const unsigned char *)src + (size_t)i * lane_bytes,
+               lane_bytes);
+    }
+}
+
+static void bm_copy_outputs(MetalVec *v, const unsigned char *mask,
+                            unsigned short *cam,
                             unsigned char *depth, unsigned char *edge,
                             float *scal, float *rew, unsigned char *done,
-                            float *pose, int *status) {
-    if (cam && cam != v->cam_pool)
-        memcpy(cam, v->cam_pool, (size_t)v->n * CU_NPIX * sizeof *cam);
-    if (depth && depth != v->dep_pool)
-        memcpy(depth, v->dep_pool, (size_t)v->n * CU_NPIX);
-    if (edge && edge != v->edg_pool)
-        memcpy(edge, v->edg_pool, (size_t)v->n * CU_NPIX);
-    if (scal && scal != v->scal)
-        memcpy(scal, v->scal, (size_t)v->n * 6 * sizeof *scal);
-    if (rew && rew != v->rew)
-        memcpy(rew, v->rew, (size_t)v->n * sizeof *rew);
-    if (done && done != v->done)
-        memcpy(done, v->done, (size_t)v->n);
-    if (pose && pose != v->pose)
-        memcpy(pose, v->pose, (size_t)v->n * 5 * sizeof *pose);
-    if (status && status != v->status)
-        memcpy(status, v->status, (size_t)v->n * CU_STATUS_K * sizeof *status);
+                            float *pose, int *status, int *inventory) {
+    bm_copy_lanes(cam, v->cam_pool, CU_NPIX * sizeof *cam, v->n, mask);
+    bm_copy_lanes(depth, v->dep_pool, CU_NPIX, v->n, mask);
+    bm_copy_lanes(edge, v->edg_pool, CU_NPIX, v->n, mask);
+    bm_copy_lanes(scal, v->scal, 6 * sizeof *scal, v->n, mask);
+    bm_copy_lanes(rew, v->rew, sizeof *rew, v->n, mask);
+    bm_copy_lanes(done, v->done, sizeof *done, v->n, mask);
+    bm_copy_lanes(pose, v->pose, 5 * sizeof *pose, v->n, mask);
+    bm_copy_lanes(status, v->status, CU_STATUS_K * sizeof *status, v->n,
+                  mask);
+    bm_copy_lanes(inventory, v->inventory,
+                  CU_INVENTORY_K * sizeof *inventory, v->n, mask);
 }
 
 extern "C" {
@@ -583,10 +600,38 @@ int blaze_reset(void *vh, const unsigned char *mask) {
     return 0;
 }
 
+/* Emit public observations for the current reset state without an action or
+ * tick. dec_cam_fresh is render scheduling scratch, not gameplay state. */
+int blaze_observe_full(void *vh, const unsigned char *mask,
+                       unsigned short *cam, unsigned char *depth,
+                       unsigned char *edge, float *scal, float *rew,
+                       unsigned char *done, float *pose, int *status,
+                       int *inventory) {
+    MetalVec *v = (MetalVec *)vh;
+    if (!v || v->rvol == 0) return -1;
+    for (int i = 0; i < v->n; ++i)
+        v->envs[i].dec_cam_fresh = (!mask || mask[i]) ? 1 : 0;
+    if (!bm_render(v, -1)) return -1;
+    bm_parallel((size_t)v->n, ^(size_t i) {
+        Blaze *e = &v->envs[i];
+        if (mask && !mask[i]) return;
+        e->dec_cam_fresh = 0;
+        blaze_decision_finalize(e, &v->st, v->scal + i * 6, nullptr,
+                                v->done + i, v->pose + i * 5, v->atk_gate);
+        v->rew[i] = 0.0f;
+        blaze_fill_status(e, v->status + i * CU_STATUS_K);
+        blaze_fill_inventory(e, v->inventory + i * CU_INVENTORY_K);
+    });
+    bm_copy_outputs(v, mask, cam, depth, edge, scal, rew, done, pose, status,
+                    inventory);
+    return 0;
+}
+
 int blaze_step_full(void *vh, const double *actions, int repeat,
                     unsigned short *cam, unsigned char *depth,
                     unsigned char *edge, float *scal, float *rew,
-                    unsigned char *done, float *pose, int *status) {
+                    unsigned char *done, float *pose, int *status,
+                    int *inventory) {
     MetalVec *v = (MetalVec *)vh;
     if (!v || !actions || repeat < 1) return -1;
     if (v->rvol == 0) {
@@ -620,10 +665,12 @@ int blaze_step_full(void *vh, const double *actions, int repeat,
                                 v->rew + i, v->done + i, v->pose + i * 5,
                                 v->atk_gate);
         blaze_fill_status(e, v->status + i * CU_STATUS_K);
+        blaze_fill_inventory(e, v->inventory + i * CU_INVENTORY_K);
     });
     BmClock::time_point t3 = BmClock::now();
     v->last_tick_ms = bm_ms(t0, t1) + bm_ms(t2, t3);
-    bm_copy_outputs(v, cam, depth, edge, scal, rew, done, pose, status);
+    bm_copy_outputs(v, nullptr, cam, depth, edge, scal, rew, done, pose, status,
+                    inventory);
     return 0;
 }
 
@@ -632,7 +679,7 @@ int blaze_step(void *vh, const double *actions, int repeat,
                unsigned char *edge, float *scal, float *rew,
                unsigned char *done, float *pose) {
     return blaze_step_full(vh, actions, repeat, cam, depth, edge, scal, rew,
-                           done, pose, nullptr);
+                           done, pose, nullptr, nullptr);
 }
 
 int blaze_capture(void *vh, int env, int slot) {
@@ -653,6 +700,8 @@ int blaze_capture(void *vh, int env, int slot) {
         return -1;
     src = &v->snaps[v->assign[env]];
     (void)blaze_capture_head(e, &next.head, next.items);
+    blaze_capture_furnace_state(e, &next.furnace);
+    next.has_furnace_state = 1;
     next.nactive = (unsigned)e->n_items;
     if (!bm_mul((size_t)v->rvol, sizeof *next.cells, &cell_bytes))
         goto fail;
@@ -711,6 +760,28 @@ fail:
     return -1;
 }
 
+int blaze_save_snapshot(void *vh, int slot, const char *path,
+                        char *err, int err_cap) {
+    MetalVec *v = (MetalVec *)vh;
+    if (!v || slot < 0 || slot >= v->nsnaps || !path) {
+        if (err && err_cap > 0)
+            snprintf(err, (size_t)err_cap, "invalid snapshot slot/path");
+        return -1;
+    }
+    return blaze_snapshot_save(path, &v->snaps[slot], err, err_cap) ? 0 : -1;
+}
+
+int blaze_snapshot_furnace_state(void *vh, int slot, void *out,
+                                 int out_bytes) {
+    MetalVec *v = (MetalVec *)vh;
+    if (!v || slot < 0 || slot >= v->nsnaps || !out ||
+        out_bytes != (int)sizeof(RlSnapFurnaceState) ||
+        !v->snaps[slot].has_furnace_state)
+        return -1;
+    memcpy(out, &v->snaps[slot].furnace, sizeof(RlSnapFurnaceState));
+    return 0;
+}
+
 int blaze_obs_size(void) { return (int)sizeof(CuBinObs); }
 
 int blaze_emit(void *vh, int env, int want_cam, void *out) {
@@ -724,7 +795,7 @@ int blaze_emit(void *vh, int env, int want_cam, void *out) {
     return 0;
 }
 
-static int bm_tick_one(MetalVec *v, int env, const double a[13]) {
+static int bm_tick_one(MetalVec *v, int env, const double a[15]) {
     CuAction act;
     memset(&act, 0, sizeof act);
     act.forward = (float)a[0]; act.strafe = (float)a[1];
@@ -732,6 +803,8 @@ static int bm_tick_one(MetalVec *v, int env, const double a[13]) {
     act.jump = (int)a[4]; act.sneak = (int)a[5];
     act.sprint = (int)a[6]; act.attack = (int)a[7]; act.use = (int)a[8];
     act.hotbar_sel = (int)a[9];
+    if ((int)a[13] >= 0)
+        (void)blaze_do_inventory_swap(&v->envs[env], (int)a[13], (int)a[14]);
     if ((int)a[10] >= 0)
         (void)blaze_do_craft(&v->envs[env], (int)a[10], v->recipes,
                              v->nrecipes);
@@ -742,7 +815,7 @@ static int bm_tick_one(MetalVec *v, int env, const double a[13]) {
     return 0;
 }
 
-int blaze_tick_raw(void *vh, int env, const double a[13], int want_cam,
+int blaze_tick_raw(void *vh, int env, const double a[15], int want_cam,
                    void *out) {
     MetalVec *v = (MetalVec *)vh;
     if (!v || env < -1 || env >= v->n || !blaze_action_valid(a)) {
@@ -841,6 +914,7 @@ void *blaze_output_ptr(void *h, int kind) {
         case BLAZE_OUT_DONE: return v->done;
         case BLAZE_OUT_POSE: return v->pose;
         case BLAZE_OUT_STATUS: return v->status;
+        case BLAZE_OUT_INVENTORY: return v->inventory;
         default: return nullptr;
     }
 }
@@ -857,8 +931,14 @@ size_t blaze_output_bytes(void *h, int kind) {
         case BLAZE_OUT_DONE: return (size_t)v->n;
         case BLAZE_OUT_POSE: return (size_t)v->n * 5 * sizeof(float);
         case BLAZE_OUT_STATUS: return (size_t)v->n * CU_STATUS_K * sizeof(int);
+        case BLAZE_OUT_INVENTORY:
+            return (size_t)v->n * CU_INVENTORY_K * sizeof(int);
         default: return 0;
     }
 }
+
+int blaze_abi_version(void) { return BLAZE_ABI_VERSION; }
+int blaze_action_width(void) { return BLAZE_ACT_HEADS; }
+int blaze_inventory_width(void) { return CU_INVENTORY_K; }
 
 } /* extern "C" */

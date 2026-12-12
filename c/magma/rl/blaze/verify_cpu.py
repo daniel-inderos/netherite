@@ -28,6 +28,9 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
+
+from metal_test_utils import write_inventory_swap_snapshot
 
 RL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAGMA = os.path.dirname(RL)
@@ -137,12 +140,14 @@ class Blaze1:
         return self.buf.raw
 
     def step(self, act):
-        a = (ctypes.c_double * 13)(
+        a = (ctypes.c_double * 15)(
             act.get("forward", 0), act.get("strafe", 0), act.get("dyaw", 0),
             act.get("dpitch", 0), act.get("jump", 0), act.get("sneak", 0),
             act.get("sprint", 0), act.get("attack", 0), act.get("use", 0),
             act.get("hotbar", -1), act.get("craft", -1),
-            act.get("interact", 0), act.get("smelt", 0))
+            act.get("interact", 0), act.get("smelt", 0),
+            act.get("inventory_source", -1),
+            act.get("inventory_hotbar", -1))
         r = self.lib.blaze_tick_raw(ctypes.c_void_p(self.h), 0, a,
                                     act.get("cam", 1), self.buf)
         assert r == 0, "blaze_tick_raw failed"
@@ -152,6 +157,20 @@ class Blaze1:
         out = (ctypes.c_double * 21)()
         self.lib.blaze_debug_state(ctypes.c_void_p(self.h), 0, out, 21)
         return list(out)
+
+    def inventory(self):
+        out = (ctypes.c_int * 108)()
+        self.lib.blaze_observe_full.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        assert self.lib.blaze_observe_full(
+            ctypes.c_void_p(self.h), None, None, None, None, None, None,
+            None, None, None, out) == 0
+        return [(int(out[3 * slot]), int(out[3 * slot + 1]),
+                 int(out[3 * slot + 2]))
+                for slot in range(36)]
 
     def close(self):
         self.lib.blaze_destroy(ctypes.c_void_p(self.h))
@@ -240,6 +259,57 @@ def run_seed(seed, snap, actions, label, show_final_inv=False):
     return ok
 
 
+def real_inventory_swap_gate():
+    """JSON real magma and CPU Blaze expose and execute the same slot swap."""
+    with tempfile.TemporaryDirectory(prefix="blaze-real-inventory-") as td:
+        snap = write_inventory_swap_snapshot(
+            os.path.join(td, "inventory-swap.bsnp"))
+        proc = subprocess.Popen(
+            [BIN, "--rl", "--render", "off", "--pace", "unlimited",
+             "--seed", str(0x123456789), "--mobs", "off",
+             "--snapshot-in", snap],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1)
+
+        def read_obs():
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError(
+                        f"real inventory gate died: {proc.stderr.read()}")
+                if line.startswith("{"):
+                    return json.loads(line)
+
+        blaze = Blaze1(snap)
+        try:
+            before = read_obs()
+            real_before = list(zip(before["inventory_ids"],
+                                   before["inventory_counts"],
+                                   before["inventory_meta"]))
+            if real_before != blaze.inventory():
+                raise AssertionError("real/Blaze initial public layout differs")
+            action = {"inventory_source": 9, "inventory_hotbar": 0}
+            proc.stdin.write(json.dumps(action) + "\n")
+            proc.stdin.flush()
+            after = read_obs()
+            blaze.step(action)
+            real_after = list(zip(after["inventory_ids"],
+                                  after["inventory_counts"],
+                                  after["inventory_meta"]))
+            blaze_after = blaze.inventory()
+            if real_after != blaze_after:
+                raise AssertionError("real/Blaze swapped public layout differs")
+            if real_after[0] != real_before[9] or \
+                    real_after[9] != real_before[0]:
+                raise AssertionError("real magma did not swap sampled slots")
+        finally:
+            blaze.close()
+            proc.kill()
+            proc.wait()
+    print("  real inventory protocol: sampled slots + public id/count/meta "
+          "layout ZERO diffs")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", default=",".join(map(str, TRAIN_SEEDS)))
@@ -265,6 +335,8 @@ def main():
                          "fresh-spawn snapshot")
     args = ap.parse_args()
     seeds = [int(s) for s in args.seeds.split(",")]
+
+    real_inventory_swap_gate()
 
     npass = 0
     total = 0

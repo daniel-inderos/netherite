@@ -13,21 +13,24 @@
  *                                         fluids CA is not simulated)
  *   blaze_assign(h, snap_idx[n])       -> per-env snapshot binding
  *   blaze_reset(h, mask[n] or NULL)
- *   blaze_step(h, actions[n][13] doubles, repeat, cam, depth, edge, scal,
+ *   blaze_step(h, actions[n][15] doubles, repeat, cam, depth, edge, scal,
  *              rew, done, pose)
  *     actions row = the FULL raw action vector (blaze_tick_raw layout):
  *     {forward,strafe,dyaw,dpitch,jump,sneak,sprint,attack,use,hotbar(-1),
- *      craft(-1),interact,smelt}; craft/interact/smelt fire once, pre-tick,
+ *      craft(-1),interact,smelt,inventory_source(-1 or 9..35),
+ *      inventory_hotbar(-1 or 0..8)}; swap/craft/interact/smelt fire once,
+ *     pre-tick,
  *     before sub-tick 0. Legacy 5-head trainer actions are expanded to this
  *     layout in blaze.py (bit-identical decode).
  *   blaze_destroy(h)
  * Verify helpers (batch-of-1 lockstep vs the real magma_game):
  *   blaze_obs_size() -> sizeof(CuBinObs) == sizeof(RlBinObs)
  *   blaze_emit(h, env, want_cam, out)  -> BOLR-layout obs, no tick
- *   blaze_tick_raw(h, env, a[13], want_cam, out) -> one action line: craft/
- *       interact/smelt primitives then one gm_runtime_tick equivalent + obs;
+ *   blaze_tick_raw(h, env, a[15], want_cam, out) -> one action line: swap/
+ *       craft/interact/smelt primitives then one tick equivalent + obs;
  *       a = {forward,strafe,dyaw,dpitch,jump,sneak,sprint,attack,use,hotbar,
- *       craft(-1=none),interact,smelt}; env == -1 broadcasts the same action to
+ *       craft(-1=none),interact,smelt,inventory_source,
+ *       inventory_hotbar}; env == -1 broadcasts the same action to
  *       ALL envs (no obs; out ignored) - the verify chain gate's batched
  *       lane stepper
  *   blaze_debug_state(h, env, out[32]) -> raw doubles for divergence bisect
@@ -48,7 +51,8 @@
 #include "blaze_core.h"
 
 #define BLAZE_MAX_SNAPS 128
-#define BLAZE_ACT_HEADS 13
+#define BLAZE_ACT_HEADS 15
+#define BLAZE_ABI_VERSION 6
 
 void blaze_destroy(void *vh);
 
@@ -278,8 +282,10 @@ int blaze_assign(void *vh, const int *snap_idx) {
 static void cu_reset_env(CuVec *v, int i) {
     const CuSnapshot *s = &v->snaps[v->assign[i]];
     blaze_reset_from_snapshot(&v->envs[i], &s->head, s->items, s->cells,
-                              s->nactive, s->coal, (int)s->ncoal, s->xz_off,
-                              s->cont, s->ncont, v->success_item);
+                              s->nactive,
+                              s->has_furnace_state ? &s->furnace : NULL,
+                              s->coal, (int)s->ncoal, s->xz_off, s->cont,
+                              s->ncont, v->success_item);
 }
 
 int blaze_reset(void *vh, const unsigned char *mask) {
@@ -290,6 +296,43 @@ int blaze_reset(void *vh, const unsigned char *mask) {
         if (mask && !mask[i]) continue;
         if (v->assign[i] < 0) return -1;
         cu_reset_env(v, i);
+    }
+    return 0;
+}
+
+/* Emit the public policy observation at the current state without applying
+ * an action or advancing a game tick. Used to prime action 1 after reset. */
+int blaze_observe_full(void *vh, const unsigned char *mask,
+                       unsigned short *cam, unsigned char *depth,
+                       unsigned char *edge, float *scal, float *rew,
+                       unsigned char *done, float *pose, int *status,
+                       int *inventory) {
+    CuVec *v = (CuVec *)vh;
+    int i;
+    if (!v) return -1;
+    for (i = 0; i < v->n; ++i)
+        if ((!mask || mask[i]) && v->envs[i].rvol <= 0) return -1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(v->n > 1)
+#endif
+    for (i = 0; i < v->n; ++i) {
+        Blaze *e = &v->envs[i];
+        if (mask && !mask[i]) continue;
+        blaze_render_cam(e, &v->st);
+        if (cam) memcpy(cam + (size_t)i * CU_NPIX, e->cam,
+                        CU_NPIX * sizeof *cam);
+        if (depth) memcpy(depth + (size_t)i * CU_NPIX, e->dep, CU_NPIX);
+        if (edge) memcpy(edge + (size_t)i * CU_NPIX, e->edg, CU_NPIX);
+        blaze_decision_finalize(e, &v->st,
+                                scal ? scal + (size_t)i * 6 : NULL,
+                                NULL,
+                                done ? done + i : NULL,
+                                pose ? pose + (size_t)i * 5 : NULL,
+                                v->atk_gate);
+        if (rew) rew[i] = 0.0f;
+        if (status) blaze_fill_status(e, status + (size_t)i * CU_STATUS_K);
+        if (inventory)
+            blaze_fill_inventory(e, inventory + (size_t)i * CU_INVENTORY_K);
     }
     return 0;
 }
@@ -310,7 +353,8 @@ int blaze_reset(void *vh, const unsigned char *mask) {
 int blaze_step_full(void *vh, const double *actions, int repeat,
                     unsigned short *cam, unsigned char *depth,
                     unsigned char *edge, float *scal, float *rew,
-                    unsigned char *done, float *pose, int *status) {
+                    unsigned char *done, float *pose, int *status,
+                    int *inventory) {
     CuVec *v = (CuVec *)vh;
     int i;
     if (!v || !actions || repeat < 1) return -1;
@@ -337,6 +381,8 @@ int blaze_step_full(void *vh, const double *actions, int repeat,
                                 pose ? pose + (size_t)i * 5 : NULL,
                                 v->atk_gate);
         if (status) blaze_fill_status(e, status + (size_t)i * CU_STATUS_K);
+        if (inventory)
+            blaze_fill_inventory(e, inventory + (size_t)i * CU_INVENTORY_K);
     }
     return 0;
 }
@@ -345,7 +391,7 @@ int blaze_step(void *vh, const double *actions, int repeat,
                unsigned short *cam, unsigned char *depth, unsigned char *edge,
                float *scal, float *rew, unsigned char *done, float *pose) {
     return blaze_step_full(vh, actions, repeat, cam, depth, edge, scal, rew,
-                           done, pose, NULL);
+                           done, pose, NULL, NULL);
 }
 
 /* Capture a LIVE env's full state into snapshot slot `slot` (self-generated
@@ -372,6 +418,8 @@ int blaze_capture(void *vh, int env, int slot) {
     src = &v->snaps[v->assign[env]];
     memset(&next, 0, sizeof next);
     (void)blaze_capture_head(e, &next.head, next.items);
+    blaze_capture_furnace_state(e, &next.furnace);
+    next.has_furnace_state = 1;
     next.nactive = (unsigned)e->n_items;
     if (!cu_size_mul((size_t)v->rvol, sizeof *next.cells, &cell_bytes))
         goto fail;
@@ -430,6 +478,28 @@ fail:
     return -1;
 }
 
+int blaze_save_snapshot(void *vh, int slot, const char *path,
+                        char *err, int err_cap) {
+    CuVec *v = (CuVec *)vh;
+    if (!v || slot < 0 || slot >= v->nsnaps || !path) {
+        if (err && err_cap > 0)
+            snprintf(err, (size_t)err_cap, "invalid snapshot slot/path");
+        return -1;
+    }
+    return blaze_snapshot_save(path, &v->snaps[slot], err, err_cap) ? 0 : -1;
+}
+
+int blaze_snapshot_furnace_state(void *vh, int slot, void *out,
+                                 int out_bytes) {
+    CuVec *v = (CuVec *)vh;
+    if (!v || slot < 0 || slot >= v->nsnaps || !out ||
+        out_bytes != (int)sizeof(RlSnapFurnaceState) ||
+        !v->snaps[slot].has_furnace_state)
+        return -1;
+    memcpy(out, &v->snaps[slot].furnace, sizeof(RlSnapFurnaceState));
+    return 0;
+}
+
 /* ---- verify helpers ---- */
 
 int blaze_obs_size(void) { return (int)sizeof(CuBinObs); }
@@ -442,13 +512,14 @@ int blaze_emit(void *vh, int env, int want_cam, void *out) {
     return 0;
 }
 
-/* One raw tick mirroring the real env's action-line loop: a[13] =
+/* One raw tick mirroring the real env's action-line loop: a[15] =
  * {forward,strafe,dyaw,dpitch,jump,sneak,sprint,attack,use,hotbar,
- *  craft,interact,smelt} (craft = rl_crafts index or -1; interact/smelt =
- * 0/1). The discrete primitives are applied BEFORE the tick, in rl_mode's
- * order (craft, then interact, then smelt, then gm_runtime_tick). Then
+ *  craft,interact,smelt,inventory_source,inventory_hotbar} (craft =
+ * rl_crafts index or -1; interact/smelt = 0/1). The discrete primitives are
+ * applied BEFORE the tick, in rl_mode's order (swap, craft, interact, smelt,
+ * then gm_runtime_tick). Then
  * emits the obs exactly as rl_emit_obs would (want_cam semantics included). */
-int blaze_tick_raw(void *vh, int env, const double a[13], int want_cam,
+int blaze_tick_raw(void *vh, int env, const double a[15], int want_cam,
                    void *out) {
     CuVec *v = (CuVec *)vh;
     CuAction act;
@@ -476,6 +547,8 @@ int blaze_tick_raw(void *vh, int env, const double a[13], int want_cam,
     act.attack = (int)a[7];
     act.use = (int)a[8];
     act.hotbar_sel = (int)a[9];
+    if ((int)a[13] >= 0)
+        (void)blaze_do_inventory_swap(&v->envs[env], (int)a[13], (int)a[14]);
     if ((int)a[10] >= 0)
         (void)blaze_do_craft(&v->envs[env], (int)a[10], v->recipes,
                              v->nrecipes);
@@ -488,6 +561,10 @@ int blaze_tick_raw(void *vh, int env, const double a[13], int want_cam,
     if (out) blaze_emit_bolr(&v->envs[env], &v->st, (CuBinObs *)out, want_cam);
     return 0;
 }
+
+int blaze_abi_version(void) { return BLAZE_ABI_VERSION; }
+int blaze_action_width(void) { return BLAZE_ACT_HEADS; }
+int blaze_inventory_width(void) { return CU_INVENTORY_K; }
 
 /* Raw sim state for divergence bisecting: layout in blaze_debug_fill. */
 int blaze_debug_state(void *vh, int env, double *out, int cap) {

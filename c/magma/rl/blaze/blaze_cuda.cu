@@ -5,7 +5,7 @@
  *             (host-compacted env list; bulk = 1 thread/cell)
  *   k_tick  : blaze_decision_begin + `repeat` blaze_decision_subtick per env
  *             thread (dyaw/dpitch on sub-tick 0 only; craft/interact
- *             pre-tick on sub-tick 0), full 12-double raw action rows;
+ *             pre-tick on sub-tick 0), full 15-double raw action rows;
  *             physics-window recenter refills run WARP-COOPERATIVELY (see
  *             the kernel comment; BLAZE_LEGACY_RECENTER=1 selects the old
  *             serial-recenter kernel at create for A/B)
@@ -16,12 +16,13 @@
  * Envs are fully independent - no shared device state beyond the read-only
  * sin table, recipe table and snapshot cache.
  *
- * Action ABI (mirrors blaze_cpu.c): blaze_step takes double actions[n][12] =
+ * Action ABI (mirrors blaze_cpu.c): blaze_step takes double actions[n][15] =
  * the FULL raw action vector in blaze_tick_raw order {forward,strafe,dyaw,
- * dpitch,jump,sneak,sprint,attack,use,hotbar(-1),craft(-1),interact}.
- * craft/interact are pre-tick primitives, applied once before sub-tick 0 in
- * the SAME thread and order as the CPU driver. Legacy 5-head trainer actions
- * are expanded to this layout in blaze.py (bit-identical decode).
+ * dpitch,jump,sneak,sprint,attack,use,hotbar(-1),craft(-1),interact,smelt,
+ * inventory_source(-1 or 9..35),inventory_hotbar(-1 or 0..8)}. The exact
+ * sampled slot swap and craft/interact/smelt are pre-tick primitives, applied
+ * once before sub-tick 0 in the SAME thread and order as the CPU driver.
+ * Legacy trainer actions are expanded in blaze.py (bit-identical decode).
  *
  * Pointer convention: blaze_step's actions and all outputs are DEVICE
  * pointers on the .so's device (torch cuda tensors' .data_ptr()); everything
@@ -51,7 +52,8 @@
 #include "blaze_core.h"
 
 #define BLAZE_MAX_SNAPS 128
-#define BLAZE_ACT_HEADS 13
+#define BLAZE_ACT_HEADS 15
+#define BLAZE_ABI_VERSION 6
 #define CU_TPB 128
 /* k_tick is latency-bound (1 env/thread, big serial per-thread chains) and
  * small-grid: at N=4096 TPB=128 makes only 32 blocks, parking everything on
@@ -70,6 +72,8 @@ typedef struct {
     RlSnapHead head;
     RlSnapItem items[BLAZE_SNAP_MAX_ITEMS];
     unsigned nactive;
+    RlSnapFurnaceState furnace;
+    int has_furnace_state;
     const u16 *cells;            /* device, head.rnx*rny*rnz packed states */
     const int *coal;             /* device, ncoal x 3 */
     int ncoal;
@@ -156,11 +160,16 @@ int blaze_step(void *vh, const double *actions, int repeat,
 int blaze_step_full(void *vh, const double *actions, int repeat,
                     unsigned short *cam, unsigned char *depth,
                     unsigned char *edge, float *scal, float *rew,
-                    unsigned char *done, float *pose, int *status);
+                    unsigned char *done, float *pose, int *status,
+                    int *inventory);
 int blaze_capture(void *vh, int env, int slot);
+int blaze_save_snapshot(void *vh, int slot, const char *path,
+                        char *err, int err_cap);
+int blaze_snapshot_furnace_state(void *vh, int slot, void *out,
+                                 int out_bytes);
 int blaze_obs_size(void);
 int blaze_emit(void *vh, int env, int want_cam, void *out);
-int blaze_tick_raw(void *vh, int env, const double a[13], int want_cam,
+int blaze_tick_raw(void *vh, int env, const double a[15], int want_cam,
                    void *out);
 int blaze_debug_state(void *vh, int env, double *out, int cap);
 int blaze_op_count(void);
@@ -178,6 +187,7 @@ __global__ void k_reset_scalar(Blaze *envs, const int *active, int nactive,
     int i = active[gi];
     const CuSnapDev *s = &snaps[assign[i]];
     blaze_reset_scalar(&envs[i], &s->head, s->items, s->nactive,
+                       s->has_furnace_state ? &s->furnace : NULL,
                        s->coal, s->ncoal,
                        s->xz_off, s->cont, s->ncont, success_item);
 }
@@ -547,10 +557,25 @@ __global__ void k_obs(Blaze *envs, int n, const McSinTable *st,
     if (edge)  edge[(size_t)i * CU_NPIX + pix] = e->edg[pix];
 }
 
+__global__ void k_observe_obs(Blaze *envs, const int *active, int nactive,
+                              const McSinTable *st,
+                              unsigned short *cam, unsigned char *depth,
+                              unsigned char *edge) {
+    int gi = blockIdx.x * blockDim.x + threadIdx.x;
+    int ai = gi / CU_NPIX, pix = gi % CU_NPIX;
+    if (ai >= nactive) return;
+    int i = active[ai];
+    Blaze *e = &envs[i];
+    blaze_render_cam_pixel(e, st, pix);
+    if (cam)   cam[(size_t)i * CU_NPIX + pix] = e->cam[pix];
+    if (depth) depth[(size_t)i * CU_NPIX + pix] = e->dep[pix];
+    if (edge)  edge[(size_t)i * CU_NPIX + pix] = e->edg[pix];
+}
+
 __global__ void k_final(Blaze *envs, int n, const McSinTable *st,
                         float *scal, float *rew,
                         unsigned char *done, float *pose, double atk_gate,
-                        int *status) {
+                        int *status, int *inventory) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     blaze_decision_finalize(&envs[i], st,
@@ -560,6 +585,26 @@ __global__ void k_final(Blaze *envs, int n, const McSinTable *st,
                             pose ? pose + (size_t)i * 5 : NULL,
                             atk_gate);
     if (status) blaze_fill_status(&envs[i], status + (size_t)i * CU_STATUS_K);
+    if (inventory)
+        blaze_fill_inventory(&envs[i], inventory + (size_t)i * CU_INVENTORY_K);
+}
+
+__global__ void k_observe_final(Blaze *envs, const int *active, int nactive,
+                                const McSinTable *st,
+                                float *scal, float *rew,
+                                unsigned char *done, float *pose,
+                                double atk_gate, int *status, int *inventory) {
+    int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ai >= nactive) return;
+    int i = active[ai];
+    blaze_decision_finalize(&envs[i], st,
+                            scal ? scal + (size_t)i * 6 : NULL, NULL,
+                            done ? done + i : NULL,
+                            pose ? pose + (size_t)i * 5 : NULL, atk_gate);
+    if (rew) rew[i] = 0.0f;
+    if (status) blaze_fill_status(&envs[i], status + (size_t)i * CU_STATUS_K);
+    if (inventory)
+        blaze_fill_inventory(&envs[i], inventory + (size_t)i * CU_INVENTORY_K);
 }
 
 /* Verify-helper camera path.  The regular batched path already assigns one
@@ -580,7 +625,7 @@ __global__ void k_emit(Blaze *envs, int env, const McSinTable *st,
     blaze_emit_bolr(&envs[env], st, out, 0);
 }
 
-typedef struct { double a[13]; } CuRawAct;
+typedef struct { double a[15]; } CuRawAct;
 
 /* raw tick for env `env`, or for ALL n envs when env == -1 (one thread per
  * env; the chain gate's 64-identical-lanes stepper). Mirrors the CPU
@@ -609,6 +654,9 @@ __global__ void k_tick_raw(Blaze *envs, int env, int n, const McSinTable *st,
     act.attack = (int)ra.a[7];
     act.use = (int)ra.a[8];
     act.hotbar_sel = (int)ra.a[9];
+    if ((int)ra.a[13] >= 0)
+        (void)blaze_do_inventory_swap(&envs[i], (int)ra.a[13],
+                                      (int)ra.a[14]);
     if ((int)ra.a[10] >= 0)
         (void)blaze_do_craft(&envs[i], (int)ra.a[10], recipes, nrecipes);
     if ((int)ra.a[11])
@@ -929,6 +977,8 @@ int blaze_load_snapshots(void *vh, const char *const *paths, int count,
         d->head = s.head;
         memcpy(d->items, s.items, sizeof d->items);
         d->nactive = s.nactive;
+        d->furnace = s.furnace;
+        d->has_furnace_state = s.has_furnace_state;
         d->cells = d_cells;
         d->coal = d_coal;
         d->ncoal = (int)s.ncoal;
@@ -1015,13 +1065,40 @@ int blaze_reset(void *vh, const unsigned char *mask) {
     return cu_ck(cudaStreamSynchronize(v->stream), "k_reset");
 }
 
+int blaze_observe_full(void *vh, const unsigned char *mask,
+                       unsigned short *cam, unsigned char *depth,
+                       unsigned char *edge, float *scal, float *rew,
+                       unsigned char *done, float *pose, int *status,
+                       int *inventory) {
+    CuVecCu *v = (CuVecCu *)vh;
+    int i, nact = 0, eblocks, pblocks;
+    if (!v || v->rvol == 0) return -1;
+    for (i = 0; i < v->n; ++i)
+        if (!mask || mask[i]) v->h_active[nact++] = i;
+    if (!nact) return 0;
+    cudaSetDevice(v->device);
+    if (cu_ck(cudaMemcpyAsync(v->d_active, v->h_active,
+                              (size_t)nact * sizeof(int),
+                              cudaMemcpyHostToDevice, v->stream),
+              "observe active upload")) return -1;
+    eblocks = (nact + CU_TPB - 1) / CU_TPB;
+    pblocks = (int)(((size_t)nact * CU_NPIX + CU_TPB - 1) / CU_TPB);
+    k_observe_obs<<<pblocks, CU_TPB, 0, v->stream>>>(
+        v->d_envs, v->d_active, nact, v->d_st, cam, depth, edge);
+    k_observe_final<<<eblocks, CU_TPB, 0, v->stream>>>(
+        v->d_envs, v->d_active, nact, v->d_st, scal, rew, done, pose,
+        v->atk_gate, status, inventory);
+    return cu_ck(cudaStreamSynchronize(v->stream), "blaze_observe");
+}
+
 /* blaze_step + an optional int32[n][CU_STATUS_K] status readout (device
  * pointer; the 9 rl_inv_ids counts, hotbar_sel, held item id, container).
  * status == NULL is the legacy blaze_step. */
 int blaze_step_full(void *vh, const double *actions, int repeat,
                     unsigned short *cam, unsigned char *depth,
                     unsigned char *edge, float *scal, float *rew,
-                    unsigned char *done, float *pose, int *status) {
+                    unsigned char *done, float *pose, int *status,
+                    int *inventory) {
     CuVecCu *v = (CuVecCu *)vh;
     int eblocks, pblocks;
     if (!v || !actions || repeat < 1) return -1;
@@ -1052,7 +1129,7 @@ int blaze_step_full(void *vh, const double *actions, int repeat,
     if (v->ktime) cudaEventRecord(v->ev[2], v->stream);
     k_final<<<eblocks, CU_TPB, 0, v->stream>>>(v->d_envs, v->n, v->d_st,
                                                scal, rew, done, pose,
-                                               v->atk_gate, status);
+                                               v->atk_gate, status, inventory);
     if (v->ktime) cudaEventRecord(v->ev[3], v->stream);
     if (cu_ck(cudaStreamSynchronize(v->stream), "blaze_step")) return -1;
     if (v->ktime) {
@@ -1069,7 +1146,7 @@ int blaze_step(void *vh, const double *actions, int repeat,
                unsigned short *cam, unsigned char *depth, unsigned char *edge,
                float *scal, float *rew, unsigned char *done, float *pose) {
     return blaze_step_full(vh, actions, repeat, cam, depth, edge, scal, rew,
-                           done, pose, NULL);
+                           done, pose, NULL, NULL);
 }
 
 /* Capture a LIVE env's full state into snapshot slot `slot` (self-generated
@@ -1100,6 +1177,8 @@ int blaze_capture(void *vh, int env, int slot) {
         v->nsnaps++;
     }
     (void)blaze_capture_head(&he, &d->head, d->items);
+    blaze_capture_furnace_state(&he, &d->furnace);
+    d->has_furnace_state = 1;
     d->nactive = (unsigned)he.n_items;
     if (!d->cells) {
         u16 *cells = NULL;
@@ -1174,6 +1253,60 @@ int blaze_capture(void *vh, int env, int slot) {
                             cudaMemcpyHostToDevice), "capture snap upload");
 }
 
+int blaze_save_snapshot(void *vh, int slot, const char *path,
+                        char *err, int err_cap) {
+    CuVecCu *v = (CuVecCu *)vh;
+    const CuSnapDev *src;
+    CuSnapshot host;
+    size_t cell_bytes, coal_bytes;
+    int ok;
+    if (!v || slot < 0 || slot >= v->nsnaps || !path) {
+        if (err && err_cap > 0)
+            snprintf(err, (size_t)err_cap, "invalid snapshot slot/path");
+        return -1;
+    }
+    cudaSetDevice(v->device);
+    src = &v->h_snaps[slot];
+    memset(&host, 0, sizeof host);
+    host.head = src->head;
+    memcpy(host.items, src->items, sizeof host.items);
+    host.nactive = src->nactive;
+    host.furnace = src->furnace;
+    host.has_furnace_state = src->has_furnace_state;
+    host.ncoal = (unsigned)src->ncoal;
+    cell_bytes = (size_t)v->rvol * sizeof *host.cells;
+    coal_bytes = (size_t)src->ncoal * 3 * sizeof *host.coal;
+    host.cells = (u16 *)malloc(cell_bytes);
+    host.coal = coal_bytes ? (int *)malloc(coal_bytes) : NULL;
+    if (!host.cells || (coal_bytes && !host.coal) ||
+        cu_ck(cudaMemcpy(host.cells, src->cells, cell_bytes,
+                         cudaMemcpyDeviceToHost), "save snapshot cells") ||
+        (coal_bytes &&
+         cu_ck(cudaMemcpy(host.coal, src->coal, coal_bytes,
+                          cudaMemcpyDeviceToHost), "save snapshot coal"))) {
+        free(host.cells);
+        free(host.coal);
+        if (err && err_cap > 0 && !err[0])
+            snprintf(err, (size_t)err_cap, "snapshot device readback failed");
+        return -1;
+    }
+    ok = blaze_snapshot_save(path, &host, err, err_cap);
+    free(host.cells);
+    free(host.coal);
+    return ok ? 0 : -1;
+}
+
+int blaze_snapshot_furnace_state(void *vh, int slot, void *out,
+                                 int out_bytes) {
+    CuVecCu *v = (CuVecCu *)vh;
+    if (!v || slot < 0 || slot >= v->nsnaps || !out ||
+        out_bytes != (int)sizeof(RlSnapFurnaceState) ||
+        !v->h_snaps[slot].has_furnace_state)
+        return -1;
+    memcpy(out, &v->h_snaps[slot].furnace, sizeof(RlSnapFurnaceState));
+    return 0;
+}
+
 /* ---- verify helpers (host in/out buffers) ---- */
 
 int blaze_obs_size(void) { return (int)sizeof(CuBinObs); }
@@ -1194,7 +1327,7 @@ int blaze_emit(void *vh, int env, int want_cam, void *out) {
 /* env == -1 broadcasts the same raw action to ALL envs in one launch (one
  * thread per env; no obs - use blaze_emit per lane). Mirrors the CPU
  * driver's broadcast loop. */
-int blaze_tick_raw(void *vh, int env, const double a[13], int want_cam,
+int blaze_tick_raw(void *vh, int env, const double a[15], int want_cam,
                    void *out) {
     CuVecCu *v = (CuVecCu *)vh;
     CuRawAct ra;
@@ -1215,6 +1348,10 @@ int blaze_tick_raw(void *vh, int env, const double a[13], int want_cam,
     return cu_ck(cudaMemcpy(out, v->d_obs, sizeof(CuBinObs),
                             cudaMemcpyDeviceToHost), "obs readback");
 }
+
+int blaze_abi_version(void) { return BLAZE_ABI_VERSION; }
+int blaze_action_width(void) { return BLAZE_ACT_HEADS; }
+int blaze_inventory_width(void) { return CU_INVENTORY_K; }
 
 /* op-trace readout: counters per env (buffer sizing) + the n * CU_OP_N
  * cumulative device counters copied to host `out` (row-major, env-major).

@@ -178,6 +178,42 @@ int main(void)
     CHECK(last_edit.drop_id == 4 && last_edit.drop_count == 1,
           "stone harvest emits one cobblestone item entity request");
 
+    /* A placed crafting table is a normal harvestable block in survival and
+     * must become an item entity.  The learned diamond route relies on this
+     * legal relocation; silently deleting it makes the policy's sampled
+     * break/pickup sequence impossible. */
+    printf("case B2: crafting-table harvest emits table item\n");
+    fill_flat(win);
+    psv_set_block(win, 24, 64, 24, 58);
+    PsvPlayer plt;
+    spawn_at(&plt, 24.5, 65.0, 24.5);
+    plt.ent.onGround = 1;
+    PvStats tvt; pv_init(&tvt);
+    gm_player_dig_reset();
+    GmAction table_break;
+    memset(&table_break, 0, sizeof table_break);
+    table_break.dpitch = 89.0f;
+    table_break.attack = 1;
+    GmBlockEdit table_edit = {0};
+    int saw_table_break = 0;
+    for (int t = 0; t < 120; ++t) {
+        GmBlockEdit edits[8];
+        int nedits = 0;
+        if (t > 0) table_break.dpitch = 0.0f;
+        gm_player_tick((struct Chunk *)win, (struct McSinTable *)&st,
+                       (struct PsvPlayer *)&plt, (struct PvStats *)&tvt,
+                       table_break, 0, 0, 0, edits, &nedits, 8);
+        if (nedits == 1 && edits[0].id == 0) {
+            table_edit = edits[0];
+            saw_table_break = 1;
+            break;
+        }
+    }
+    CHECK(saw_table_break, "crafting table is broken by sampled attack ticks");
+    CHECK(table_edit.drop_id == 58 && table_edit.drop_count == 1 &&
+          table_edit.drop_meta == 0,
+          "crafting-table harvest emits one table item entity request");
+
     /* ---------------- (C) UNDERWATER DIG PENALTY ---------------- */
     /* EntityPlayer.getDigSpeed: eye inside water without aqua affinity divides
      * dig speed by 5 (again by 5 if airborne). Iron pick vs stone is ~8 ticks

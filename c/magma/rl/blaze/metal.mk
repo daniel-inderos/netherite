@@ -16,7 +16,8 @@ ifeq ($(shell uname -s),Darwin)
 BLAZE_OMP :=
 endif
 
-.PHONY: blaze_metal_dylib blaze_metal_check clean-blaze-metal
+.PHONY: blaze_metal_dylib blaze_metal_check blaze_cuda_check_darwin \
+        clean-blaze-metal
 
 blaze_metal_dylib: $(BLAZE_METAL_DYLIB)
 
@@ -47,6 +48,17 @@ blaze_metal_check: $(BLAZE_METAL_DYLIB)
 	 -Wno-deprecated-declarations $(BLAZE_METAL_INCLUDES) \
 	 $(BLAZE_METAL_DIR)/blaze_metal.mm
 	@echo "Blaze Metal dylib ready: $(BLAZE_METAL_DYLIB)"
+
+# Apple has no nvcc, but its clang CUDA parser can still compile both host and
+# sm_86 device passes using a declarations-only runtime shim. This catches
+# kernel/signature/action-width drift locally without running CUDA or making
+# CUDA availability an Apple acceptance blocker. Linux continues to build the
+# real shared object with `make blaze_cuda_so` and NVIDIA's runtime headers.
+blaze_cuda_check_darwin:
+	xcrun clang++ -D__CUDACC__ -std=c++17 -nocudainc -nocudalib \
+		--cuda-gpu-arch=sm_86 -fsyntax-only \
+		-I$(BLAZE_METAL_DIR)/cuda_compile_stub -I../mc-sim/core \
+		-I$(BLAZE_METAL_DIR) $(BLAZE_METAL_DIR)/blaze_cuda.cu
 
 # The parent Makefile includes this fragment, so extend its existing clean
 # target without duplicating or replacing that recipe.
