@@ -250,12 +250,16 @@ static int rl_do_craft(GmRuntime *r, int which) {
 
 /* "interact":1 - use the nearest crafting table (or furnace) within reach,
  * scanning the cached block list. Opens the 3x3 grid (r->container = 1). */
-static int rl_do_interact(GmRuntime *r) {
+static int rl_do_interact(GmRuntime *r, int wanted_id) {
     int i, best = -1;
     double bd = 36.0;  /* gm_runtime_use_block reach check, squared */
     for (i = 0; i < rl_cache_n; ++i) {
-        if (rl_cache[i].id != 58 && rl_cache[i].id != 61 &&
-            rl_cache[i].id != 62) continue;
+        if (wanted_id == 58) {
+            if (rl_cache[i].id != 58) continue;
+        } else if (wanted_id == 61 || wanted_id == 62) {
+            if (rl_cache[i].id != 61 && rl_cache[i].id != 62) continue;
+        } else if (rl_cache[i].id != 58 && rl_cache[i].id != 61 &&
+                   rl_cache[i].id != 62) continue;
         if (rl_cache[i].d2 < bd) { bd = rl_cache[i].d2; best = i; }
     }
     if (best < 0) return 0;
@@ -731,13 +735,34 @@ static void rl_emit_obs(GmRuntime *r, int bin, int want_cam) {
                v.hotbar_sel, r->container);
         for (i = 0; i < 9; ++i)
             printf("%s%d", i ? "," : "", rl_inv_count(r, rl_inv_ids[i]));
-        /* full-inventory iron-chain counts (furnace, iron ore, ingot, iron
-         * pick) - JSON path only, the binary BOLR layout stays frozen. The
-         * hotbar overflows during the iron chain, so hotbar-only visibility
-         * cannot confirm pickups. Mirrors the qrl bridge's inv_iron. */
+        /* Full-inventory progression counts. JSON-only so the binary BOLR
+         * layout stays frozen. The hotbar overflows on extended chains, so
+         * hotbar-only visibility cannot confirm pickups. */
         printf("],\"inv_iron\":[%d,%d,%d,%d",
                rl_inv_count(r, 61), rl_inv_count(r, 15),
                rl_inv_count(r, 265), rl_inv_count(r, 257));
+        printf("],\"inv_diamond\":[%d,%d,%d,%d,%d,%d",
+               rl_inv_count(r, 264), rl_inv_count(r, 278),
+               rl_inv_count(r, 277), rl_inv_count(r, 279),
+               rl_inv_count(r, 293), rl_inv_count(r, 276));
+        printf("],\"inventory_ids\":[");
+        for (i = 0; i < ISR_MAIN_SLOTS; ++i) {
+            ICStack stack = isr_get_stack(&r->player.inv, i);
+            printf("%s%d", i ? "," : "",
+                   isr_is_empty(&stack) ? 0 : stack.item);
+        }
+        printf("],\"inventory_counts\":[");
+        for (i = 0; i < ISR_MAIN_SLOTS; ++i) {
+            ICStack stack = isr_get_stack(&r->player.inv, i);
+            printf("%s%d", i ? "," : "",
+                   isr_is_empty(&stack) ? 0 : stack.count);
+        }
+        printf("],\"inventory_meta\":[");
+        for (i = 0; i < ISR_MAIN_SLOTS; ++i) {
+            ICStack stack = isr_get_stack(&r->player.inv, i);
+            printf("%s%d", i ? "," : "",
+                   isr_is_empty(&stack) ? 0 : stack.meta);
+        }
         printf("],\"blocks\":[");
         for (i = 0; i < RL_NBLOCKS; ++i) {
             if (i < nblk)
@@ -848,9 +873,19 @@ int gm_rl_run(const GmConfig *cfg) {
                                         (int)rl_num(line, "snapshot_r", 32));
         }
         {
+            int source = (int)rl_num(line, "inventory_source", -1);
+            int destination = (int)rl_num(line, "inventory_hotbar", -1);
             int craft = (int)rl_num(line, "craft", -1);
+            if (source >= 9 && source < ISR_MAIN_SLOTS &&
+                destination >= 0 && destination < 9) {
+                ICStack tmp = r.player.inv.main[source];
+                r.player.inv.main[source] = r.player.inv.main[destination];
+                r.player.inv.main[destination] = tmp;
+            }
             if (craft >= 0) (void)rl_do_craft(&r, craft);
-            if ((int)rl_num(line, "interact", 0)) (void)rl_do_interact(&r);
+            if ((int)rl_num(line, "interact", 0))
+                (void)rl_do_interact(
+                    &r, (int)rl_num(line, "interact_block", 0));
             if ((int)rl_num(line, "smelt", 0)) (void)rl_do_smelt(&r);
         }
         {
